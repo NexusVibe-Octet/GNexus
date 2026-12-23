@@ -9,11 +9,13 @@
 //!             windows/ (implemented) · linux/ (prepared stubs) · mock
 //! keycode  ── platform-neutral keys/buttons + Win32 scan code & evdev tables
 //! profiles ── TOML profiles, exe → profile rules, auto-switch, hot reload
+//! files    ── configuration files written in one step
 //! runtime  ── HID + engine threads packaged for g13d and the GUI
 //! ```
 
 pub mod device;
 pub mod engine;
+pub mod files;
 pub mod headset;
 pub mod keycode;
 pub mod lcd;

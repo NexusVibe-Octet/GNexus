@@ -259,6 +259,31 @@ impl ForegroundWatcher for FakeWatcher {
     }
 }
 
+/// Without foreground detection, "test everywhere" and the preview must end too.
+#[test]
+fn manager_without_watcher_returns_to_the_default_profile() {
+    let dir = temp_dir("no-watcher");
+    fs::create_dir_all(&dir).unwrap();
+    write_profile(&dir, "base", "Base", vec![], "F1");
+    write_profile(&dir, "notes", "Notes", vec![], "F2");
+    let mut mgr = ProfileManager::new(ProfileStore::open(&dir).unwrap(), None);
+    let (tx, _rx) = channel();
+    let mut engine = Engine::new(Arc::new(RecordingInjector::new()), tx, mgr.initial_profile());
+    mgr.set_pinned(Some("notes".into()));
+    mgr.poll_foreground(&mut engine);
+    assert_eq!(mgr.active_id(), "notes");
+    mgr.set_pinned(None);
+    mgr.poll_foreground(&mut engine);
+    assert_eq!(mgr.active_id(), "base");
+    mgr.set_preview(Some("notes".into()));
+    mgr.poll_foreground(&mut engine);
+    assert_eq!(mgr.active_id(), "notes");
+    mgr.set_preview(None);
+    mgr.poll_foreground(&mut engine);
+    assert_eq!(mgr.active_id(), "base");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn manager_switches_on_focus_and_releases_held_keys() {
     let dir = temp_dir("manager");

@@ -53,9 +53,7 @@ impl Settings {
     }
 
     pub fn load(path: Option<&Path>) -> Self {
-        path.and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        path.map(g13_daemon::files::load_json).unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -69,7 +67,7 @@ impl Settings {
             fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path, text).map_err(|e| e.to_string())
+        g13_daemon::files::write(path, text).map_err(|e| e.to_string())
     }
 }
 

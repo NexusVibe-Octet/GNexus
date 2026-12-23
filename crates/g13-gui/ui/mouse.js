@@ -261,7 +261,7 @@ const Mouse = {
       html = t("« <b>{name}</b> » n'est associé à aucun jeu : c'est « <b>{def}</b> » ★ qui s'applique partout.", { name, def: esc(this.softName(def)) });
     }
     $(".ms-bar").classList.toggle("warn", warn);
-    $("#ms-state").innerHTML = "· " + html + (st.charging ? " · " + esc(t("en charge")) : "");
+    $("#ms-state").innerHTML = "· " + (st.asleep ? `<b>${esc(t("en veille ou éteinte"))}</b> · ` : "") + html + (st.charging ? " · " + esc(t("en charge")) : "");
     return true;
   },
 
@@ -340,8 +340,8 @@ const Mouse = {
   update(st) {
     // in real time every click (on this page too) comes back as "pressed": only light the drawing,
     // re-rendering would replace the element under the pointer and lose the click
-    const strip = (s) => JSON.stringify({ ...s, pressed: null });
-    if (this.status && strip(st) === strip(this.status)) {
+    const strip = (s) => JSON.stringify({ ...s, pressed: null, message: null, error: false });
+    if (this.status && !st.message && strip(st) === strip(this.status)) {
       this.status = st;
       MouseDevice.setPressed(st.pressed || []);
       return;
@@ -732,7 +732,7 @@ const Mouse = {
       tab.classList.toggle("off", !st?.connected);
       tab.querySelector(".mouse-tab-name").textContent = st?.connected ? st.name : t("SOURIS");
       tab.querySelector(".mouse-batt").innerHTML = st?.connected && st.battery != null ? BATTERY_ICON(st.battery, st.charging) : "";
-      tab.title = st?.connected ? `${st.name} · ${st.battery ?? "?"} %${st.charging ? " · " + t("en charge") : ""}` : t("Souris non détectée");
+      tab.title = st?.connected ? `${st.name} · ${st.battery ?? "?"} %${st.asleep ? " · " + t("en veille ou éteinte") : st.charging ? " · " + t("en charge") : ""}` : t("Souris non détectée");
     }
   },
 
@@ -757,6 +757,7 @@ const Mouse = {
     const editing = this.sector();
     const soft = this.host() ? this.softIndex() : null;
     $("#ms-state").textContent = "· " + [
+      st.asleep ? t("en veille ou éteinte") : "",
       this.host() ? t("temps réel, profil {n}", { n: (st.soft_active ?? 0) + 1 })
         : st.profile ? t("profil interne {n}", { n: st.profile }) : t("pilotée par un logiciel"),
       this.host() ? (soft !== st.soft_active ? t("vous modifiez le profil {n}", { n: soft + 1 }) : "")

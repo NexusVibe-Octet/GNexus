@@ -66,29 +66,48 @@ function bankActions(bank = S.bank) {
 // ---- saving -----------------------------------------------------------------------
 
 let saveTimer;
+let pendingSave = null; // { id, dto, msg }: edited, not written yet
+let saving = Promise.resolve();
 /** Colour dialog while open: { target, h, s, v } (see openColor). */
 let CP = null;
+/** Write the profile edited, after a short pause. It is noted now: another one may be
+ *  shown by then. */
 function save(msg) {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    const dto = structuredClone(S.dto);
-    // half-typed rules are kept in the UI but not written
-    dto.rules = (dto.rules || []).filter((r) => (r.exe && r.exe.trim()) || (r.title && r.title.trim()))
-      .map((r) => {
-        const o = {};
-        if (r.exe && r.exe.trim()) o.exe = r.exe.trim();
-        if (r.title && r.title.trim()) o.title = r.title.trim();
-        return o;
-      });
-    try {
-      await invoke("save_profile", { id: S.editId, profile: dto });
-      if (msg) toast(msg);
-      refreshProfiles();
-    } catch (e) {
-      toast(t("Non enregistré : {e}", { e }), true);
-    }
-  }, 220);
+  pendingSave = { id: S.editId, dto: S.dto, msg };
+  saveTimer = setTimeout(flushSave, 220);
 }
+
+/** Write what is waiting now (before showing, copying or exporting a profile). */
+function flushSave() {
+  clearTimeout(saveTimer);
+  const p = pendingSave;
+  pendingSave = null;
+  if (p?.id) saving = saving.then(() => writeProfile(p));
+  return saving;
+}
+
+async function writeProfile({ id, dto: edited, msg }) {
+  const dto = structuredClone(edited);
+  // half-typed rules are kept in the UI but not written
+  dto.rules = (dto.rules || []).filter((r) => (r.exe && r.exe.trim()) || (r.title && r.title.trim()))
+    .map((r) => {
+      const o = {};
+      if (r.exe && r.exe.trim()) o.exe = r.exe.trim();
+      if (r.title && r.title.trim()) o.title = r.title.trim();
+      return o;
+    });
+  try {
+    await invoke("save_profile", { id, profile: dto });
+    if (msg) toast(msg);
+    refreshProfiles();
+  } catch (e) {
+    toast(t("Non enregistré : {e}", { e }), true);
+  }
+}
+// the window is left or closed: nothing waits
+window.addEventListener("blur", () => flushSave());
+window.addEventListener("pagehide", () => flushSave());
 
 // ---- profiles ---------------------------------------------------------------------
 
@@ -105,6 +124,7 @@ async function refreshProfiles() {
 
 async function loadEdit(id) {
   try {
+    await flushSave();
     const dto = await invoke("load_profile", { id });
     S.editId = id;
     S.dto = dto;
@@ -208,6 +228,7 @@ $("#ov-assign").addEventListener("click", async () => {
   }
   if (!S.game || !S.editId) return;
   try {
+    await flushSave();
     await invoke("assign_game", { id: S.editId, exe: S.game });
     await refreshProfiles();
     await loadEdit(S.editId);
@@ -603,6 +624,7 @@ async function renderDetected() {
 
 async function bindApp(exe) {
   try {
+    await flushSave();
     await invoke("assign_game", { id: S.editId, exe });
     await refreshProfiles();
     const keepTab = S.advTab;
@@ -963,7 +985,7 @@ $("#btn-dup").addEventListener("click", async () => {
   if (!S.dto) return;
   const name = await ask(t("DUPLIQUER LE PROFIL"), t("{name} (copie)", { name: S.dto.name }));
   if (!name) return;
-  try { const id = await invoke("create_profile", { name, from: S.editId }); await refreshProfiles(); await loadEdit(id); toast(t("Profil dupliqué")); }
+  try { await flushSave(); const id = await invoke("create_profile", { name, from: S.editId }); await refreshProfiles(); await loadEdit(id); toast(t("Profil dupliqué")); }
   catch (e) { toast(String(e), true); }
 });
 $("#btn-rename").addEventListener("click", async () => {
@@ -1016,6 +1038,10 @@ $("#btn-delete").addEventListener("click", async () => {
   const ok = await ask(t("SUPPRIMER « {name} » ?", { name: S.dto.name }), "", { confirmOnly: true, ok: t("SUPPRIMER") });
   if (!ok) return;
   try {
+    // an edit still waiting would write the file again
+    clearTimeout(saveTimer);
+    pendingSave = null;
+    await saving;
     await invoke("delete_profile", { id: S.editId });
     await refreshProfiles();
     const next = S.profiles.find((p) => p.id === S.activeId) || S.profiles[0];
@@ -1050,6 +1076,7 @@ $("#btn-import").addEventListener("click", async () => {
 $("#btn-export").addEventListener("click", async () => {
   if (!S.editId) return;
   try {
+    await flushSave();
     const skipped = await invoke("export_lgs", { id: S.editId });
     if (skipped == null) return; // cancelled
     if (skipped.length) {
@@ -1069,9 +1096,9 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   const open = document.querySelector(".sheet.open, .modal.open");
   if (open || !OVERLAY) closeSheets();
-  else invoke("close_overlay");
+  else flushSave().then(() => invoke("close_overlay"));
 });
-$("#ov-close").addEventListener("click", () => { closeSheets(); invoke("close_overlay"); });
+$("#ov-close").addEventListener("click", () => { closeSheets(); flushSave().then(() => invoke("close_overlay")); });
 
 $("#bank-list").addEventListener("click", (e) => {
   const b = e.target.closest("[data-bank]");

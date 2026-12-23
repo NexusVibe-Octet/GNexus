@@ -74,6 +74,8 @@ pub enum HeadsetCommand {
     SetEqDefault(usize),
     /// "Tester partout": this profile in every application until `None`.
     PinEqProfile(Option<usize>),
+    /// The configuration files were replaced (import): read them again.
+    Reload,
 }
 
 /// Which equalizer profile is applied, and why.
@@ -156,11 +158,22 @@ impl HeadsetWorker {
                 }
                 None => {}
             }
-            while self.commands.try_recv().is_ok() {}
+            while let Ok(c) = self.commands.try_recv() {
+                if c == HeadsetCommand::Reload {
+                    self.reload();
+                }
+            }
             if self.nap(DISCOVERY) {
                 return;
             }
         }
+    }
+
+    /// The equalizer profiles were replaced on disk: use the new ones.
+    fn reload(&mut self) {
+        self.eq.profiles = super::eq::EqProfiles::load();
+        self.eq.pinned = None;
+        self.eq.active = self.eq.profiles.default;
     }
 
     /// Everything the headset tells (or only "present" when it is off).
@@ -305,7 +318,10 @@ impl HeadsetWorker {
                 return;
             }
             match self.commands.recv_timeout(Duration::from_millis(250)) {
-                Ok(HeadsetCommand::Refresh) => {
+                Ok(cmd @ (HeadsetCommand::Refresh | HeadsetCommand::Reload)) => {
+                    if cmd == HeadsetCommand::Reload {
+                        self.reload();
+                    }
                     status = Self::read(&mut h);
                     self.apply_chosen(&mut status);
                     (self.publish)(status.clone());
@@ -382,6 +398,7 @@ impl HeadsetWorker {
                     }
                     (self.publish)(status.clone());
                     status.message = None;
+                    status.error = false;
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -398,7 +415,7 @@ impl HeadsetWorker {
                     battery_at = now + BATTERY_EVERY;
                 } else if !on {
                     // the dongle itself may have been unplugged
-                    if h.link.dev.get_product_string().is_err() {
+                    if h.link.confirm_gone() {
                         return;
                     }
                 }

@@ -87,7 +87,7 @@ pub fn load(dir: &Path, id: &str) -> Result<FileDto, String> {
 
 fn write(dir: &Path, id: &str, dto: &FileDto) -> Result<(), String> {
     let text = dto_to_toml(dto).map_err(|e| e.0)?;
-    fs::write(file(dir, id)?, text).map_err(|e| e.to_string())
+    g13_daemon::files::write(&file(dir, id)?, text).map_err(|e| e.to_string())
 }
 
 /// Validate and write. Marking a profile as default clears the flag elsewhere.

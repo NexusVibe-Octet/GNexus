@@ -19,3 +19,12 @@ pub fn raise_priority() {
         log::warn!("could not raise the process priority");
     }
 }
+
+/// Position of the mouse cursor on the desktop.
+pub fn cursor_position() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut p = POINT { x: 0, y: 0 };
+    // SAFETY: valid out-pointer.
+    (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
+}

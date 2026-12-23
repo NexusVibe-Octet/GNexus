@@ -150,9 +150,10 @@ impl ProfileManager {
         }
         let preview = self.preview.clone().filter(|id| self.store.get(id).is_some());
         let Some(watcher) = self.watcher.as_mut() else {
-            if let Some(id) = preview {
-                self.activate(&id, engine);
-            }
+            // no automatic switching: the profile shown in the GUI, else the default one
+            // (also once a preview or "test everywhere" ends)
+            let id = preview.unwrap_or_else(|| self.store.default_id().to_string());
+            self.activate(&id, engine);
             return;
         };
         let app = match watcher.current() {

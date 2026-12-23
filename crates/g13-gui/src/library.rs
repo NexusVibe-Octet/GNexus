@@ -22,8 +22,8 @@ fn path(profiles_dir: &Path) -> Option<PathBuf> {
 /// The library, built from the existing profiles if it does not exist yet.
 pub fn load(profiles_dir: &Path) -> Library {
     let Some(p) = path(profiles_dir) else { return Library::new() };
-    if let Ok(text) = fs::read_to_string(&p) {
-        return serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    if p.exists() {
+        return g13_daemon::files::load_json(&p);
     }
     let lib = seed(profiles_dir);
     let _ = save(profiles_dir, &lib);
@@ -33,7 +33,7 @@ pub fn load(profiles_dir: &Path) -> Library {
 pub fn save(profiles_dir: &Path, lib: &Library) -> Result<(), String> {
     let p = path(profiles_dir).ok_or("aucun dossier de configuration")?;
     let text = serde_json::to_string_pretty(lib).map_err(|e| e.to_string())?;
-    fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))
+    g13_daemon::files::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// Macros of the G13 profiles (`*.toml`) and of the mouse profiles (`mouse-profiles.json`).

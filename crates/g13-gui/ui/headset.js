@@ -34,6 +34,7 @@ const Headset = {
   eqTimer: null,
   eq: null, // gains of the profile shown (sent after a short pause)
   editEq: null, // equalizer profile shown (null = the one in use)
+  eqOf: null, // index of the profile `eq` belongs to
   pendingEq: null, // a profile just added: shown once it exists
 
   init() {
@@ -173,8 +174,10 @@ const Headset = {
 
   /** Hear profile `i` and show it. */
   showEq(i) {
+    this.flushEq();
     this.editEq = i;
     this.eq = this.status?.eq_profiles?.[i]?.gains.slice() ?? this.eq;
+    this.eqOf = i;
     this.send("use_eq_profile", { index: i });
     this.render();
   },
@@ -211,11 +214,17 @@ const Headset = {
 
   sendEq(now = false) {
     clearTimeout(this.eqTimer);
-    const go = () => {
-      const p = this.eqProfile();
-      if (p && this.eq) this.saveEq({ ...p, gains: this.eq.slice() });
-    };
-    if (now) go(); else this.eqTimer = setTimeout(go, 150);
+    this.eqWaiting = true;
+    if (now) this.flushEq(); else this.eqTimer = setTimeout(() => this.flushEq(), 150);
+  },
+
+  /** Save the gains that wait, into the profile they were set for. */
+  flushEq() {
+    clearTimeout(this.eqTimer);
+    if (!this.eqWaiting) return;
+    this.eqWaiting = false;
+    const p = this.status?.eq_profiles?.[this.eqOf];
+    if (p && this.eq) this.send("save_eq_profile", { index: this.eqOf, profile: { ...p, gains: this.eq.slice() } });
   },
 
   /** Install / remove the equalizer effect (Windows asks for administrator rights; Linux: a PipeWire filter, no rights). */
@@ -241,8 +250,14 @@ const Headset = {
     const n = st.eq_profiles?.length || 0;
     if (this.pendingEq != null && n > this.pendingEq) { this.editEq = this.pendingEq; this.pendingEq = null; }
     if (this.editEq != null && this.editEq >= n) this.editEq = null;
-    // the gains of the profile shown, unless a slider is being dragged
-    if (!document.activeElement?.matches?.("#hs-eq input")) this.eq = this.eqProfile()?.gains.slice() ?? null;
+    // the gains of the profile shown, unless one of its sliders is being dragged (it keeps
+    // the focus afterwards: another profile must still show its own gains)
+    const shown = this.eqIndex();
+    if (shown !== this.eqOf || !this.eq || (!this.eqWaiting && !document.activeElement?.matches?.("#hs-eq input"))) {
+      this.eq = this.eqProfile()?.gains.slice() ?? null;
+      this.eqOf = shown;
+      this.eqWaiting = false;
+    }
     if (st.message && st.error) toast(t(st.message), true);
     this.renderTab();
     if (document.body.classList.contains("headset-mode")) this.render();

@@ -123,7 +123,15 @@ impl HostState {
         Self { step: usize::from(s.default_slot).min(s.dpi.len().saturating_sub(1)), ..Self::default() }
     }
 
-    fn dpi(&self, s: &MouseSettings) -> Option<u16> {
+    /// Another profile is used: its DPI step, no layer. The buttons physically down stay
+    /// known as such (their next event must not look like a new press); what they held
+    /// must have been let go first ([`HostState::release_all`]).
+    pub fn switch(&mut self, s: &MouseSettings) {
+        *self = Self { mask: self.mask, ..Self::new(s) };
+    }
+
+    /// DPI in use: the current step, or the sniper one while its button is held.
+    pub fn dpi(&self, s: &MouseSettings) -> Option<u16> {
         let i = if self.sniper { usize::from(s.shift_slot) } else { self.step };
         s.dpi.get(i).copied()
     }
@@ -153,7 +161,8 @@ impl HostState {
         out
     }
 
-    /// Everything held is let go (profile change, mouse gone, shutdown).
+    /// Everything held is let go (profile change, mouse gone, shutdown). `mask` still
+    /// tells which buttons are physically down.
     pub fn release_all(&mut self, s: &MouseSettings) -> Vec<Effect> {
         let mut out = Vec::new();
         for bit in 0..16 {
@@ -161,7 +170,8 @@ impl HostState {
                 self.release(s, &a, &mut out);
             }
         }
-        self.mask = 0;
+        self.gshift = false;
+        self.sniper = false;
         out
     }
 
@@ -292,6 +302,21 @@ mod tests {
         assert_eq!(h.buttons(&s, 1 << 4, 0, 1), vec![Effect::Key(KeyCode::T, false), Effect::Key(KeyCode::LeftCtrl, false)]);
         assert_eq!(h.buttons(&s, (1 << 4) | (1 << 8), 0, 1), vec![Effect::Key(KeyCode::F5, true)]);
         assert_eq!(h.release_all(&s), vec![Effect::Key(KeyCode::F5, false)]);
+    }
+
+    /// A "next profile" button still down when the profile changed must not count as a
+    /// new press at the next event (it switched again), nor hold anything of the new one.
+    #[test]
+    fn a_button_held_through_a_profile_change_is_not_pressed_again() {
+        let s = settings();
+        let mut h = HostState::new(&s);
+        assert_eq!(h.buttons(&s, 1 << 8, 0, 3), vec![Effect::Profile(1)]);
+        assert_eq!(h.release_all(&s), vec![]);
+        h.switch(&s);
+        // another button pressed while the first one is still down, then both let go
+        assert_eq!(h.buttons(&s, (1 << 8) | (1 << 9), 1, 3), vec![Effect::Dpi(3200)]);
+        assert_eq!(h.buttons(&s, 0, 1, 3), vec![]);
+        assert_eq!(h.buttons(&s, 1 << 8, 1, 3), vec![Effect::Profile(2)], "a real new press");
     }
 
     #[test]

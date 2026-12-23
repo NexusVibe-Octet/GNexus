@@ -82,13 +82,13 @@ pub fn collect(dir: &Path, settings: &Settings, autostart: bool) -> Result<Backu
 }
 
 /// Write back the other configuration files of `backup` (the running mouse and
-/// headset threads read them again at the next start of the app).
+/// headset threads must then read them again: their `Reload` command).
 pub fn restore_files(dir: &Path, backup: &Backup) -> Result<(), String> {
     let config = dir.parent().ok_or("aucun dossier de configuration")?;
     for (name, text) in &backup.files {
         if EXTRA_FILES.contains(&name.as_str()) {
             let path = config.join(name);
-            fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+            g13_daemon::files::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
     Ok(())
@@ -216,7 +216,7 @@ pub fn restore_profiles(dir: &Path, backup: &Backup) -> Result<(), String> {
     }
     for (id, text) in &backup.profiles {
         let path = dir.join(format!("{id}.toml"));
-        fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        g13_daemon::files::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
 }

@@ -33,7 +33,7 @@
     equalizer: { freqs: [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000], gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], min_db: -12, max_db: 12 } };
   let mouse = q.has("nomouse") ? { connected: false } : {
     connected: true, name: "G502 X PLUS", battery: 93, charging: true, profile: 2, current_dpi: 1200,
-    dpi_min: 100, dpi_max: 25600, dpi_step: 50, ghub_running: q.has("ghub"), message: null, error: false,
+    asleep: q.has("asleep"), dpi_min: 100, dpi_max: 25600, dpi_step: 50, ghub_running: q.has("ghub"), message: null, error: false,
     settings: { dpi: [800, 1200, 1600, 2400, 3200], default_slot: 2, shift_slot: 0, report_rate_hz: 500, lighting: { effect: "signature" },
       buttons: [{ mouse: "Left" }, { mouse: "Right" }, { mouse: "Middle" }, { mouse: "Back" }, { special: "gshift" }, { mouse: "Forward" },
         { special: "wheel_left" }, { special: "wheel_right" }, { special: "profile_cycle" }, { special: "dpi_up" }, { special: "dpi_down" },

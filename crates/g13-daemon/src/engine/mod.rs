@@ -35,6 +35,9 @@ use pad::{Pad, PadButton};
 /// stick-to-mouse integration later).
 pub const TICK: Duration = Duration::from_millis(10);
 
+/// How long the macros get to let go of their keys on exit.
+const MACRO_STOP: Duration = Duration::from_millis(500);
+
 /// Notifications for the other subsystems (LCD manager, IPC clients).
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiEvent {
@@ -304,9 +307,26 @@ impl Engine {
     }
 
     /// Release everything, stop all macros and unplug the virtual gamepad
-    /// (called on exit).
+    /// (called on exit). A cancelled macro lets go of its keys on its own thread:
+    /// waited for, or the process could end first and leave them down.
     pub fn shutdown(&mut self) {
+        let mut macros: Vec<MacroHandle> = self.once.drain(..).map(|(_, h)| h).collect();
+        macros.extend(self.toggled.iter_mut().filter_map(Option::take));
+        for held in &mut self.held {
+            if matches!(held, Held::Macro(_))
+                && let Held::Macro(h) = std::mem::replace(held, Held::Idle)
+            {
+                macros.push(h);
+            }
+        }
+        macros.iter().for_each(MacroHandle::cancel);
         self.release_all();
+        let end = std::time::Instant::now() + MACRO_STOP;
+        for h in macros {
+            if !h.wait(end.saturating_duration_since(std::time::Instant::now())) {
+                log::warn!("macro '{}' did not stop in time", h.name);
+            }
+        }
         self.unplug_pad();
     }
 

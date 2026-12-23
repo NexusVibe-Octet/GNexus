@@ -62,7 +62,7 @@ pub fn write_demo(dir: &Path) -> io::Result<()> {
     let path = dir.join(format!("{DEMO_ID}.toml"));
     let doc = ProfileDoc { profile: demo_profile(), rules: Vec::new(), is_default: true, number: None };
     let text = to_toml(&doc).map_err(|e| io::Error::other(e.0))?;
-    fs::write(&path, format!("{DEMO_HEADER}{text}"))?;
+    crate::files::write(&path, format!("{DEMO_HEADER}{text}"))?;
     log::info!("created default profile {}", path.display());
     Ok(())
 }

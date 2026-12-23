@@ -162,13 +162,7 @@ pub fn find_headsets(api: &HidApi) -> Vec<Headset> {
             continue;
         }
         let Ok(dev) = info.open_device(api) else { continue };
-        let link = Link {
-            dev,
-            index: logi_hidpp::DIRECT,
-            timeout: crate::mouse::link::TIMEOUT,
-            sw_id: logi_hidpp::SW_ID,
-            events: Default::default(),
-        };
+        let link = Link::new(dev, logi_hidpp::DIRECT, crate::mouse::link::TIMEOUT);
         let mut h = Headset { link, product_id: info.product_id(), adc: None, sidetone: None, eq: None };
         h.resolve();
         out.push(h);

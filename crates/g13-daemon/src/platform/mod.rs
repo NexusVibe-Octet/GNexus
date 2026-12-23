@@ -295,6 +295,18 @@ pub fn raise_priority() {
     windows::raise_priority();
 }
 
+/// Where the mouse cursor is, if the system tells (Windows; a Wayland compositor does not).
+pub fn cursor_position() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        windows::cursor_position()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Undo what the platform layer set up in the system (Linux: the KWin script).
 /// Called when G Nexus stops; nothing to do on Windows.
 pub fn shutdown() {

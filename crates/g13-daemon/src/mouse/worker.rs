@@ -17,11 +17,18 @@
 //! profiles are off, the mouse is in host mode and this thread applies G13
 //! Studio's own profiles (one per application) and carries out the buttons.
 //! Leaving (and closing G13 Studio) gives the mouse back to its memory.
+//!
+//! A button is carried out the moment its event arrives, whatever the thread is doing:
+//! every wait for an answer of the mouse hands the events over ([`Session::call`]).
+//! The collection stays open while the mouse sleeps, so the press that wakes it is
+//! carried out too; [`Session::wake`] then checks that the mouse is as we left it.
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -32,9 +39,8 @@ use logi_hidpp::onboard::{Directory, Profile};
 use serde::Serialize;
 
 use super::host::{self, Effect, HostState, SoftProfile};
-use super::link::Link;
+use super::link::{self, Event, Link, Spot, find_at, find_mice_except};
 use super::settings::{self, Lighting, MouseSettings};
-use super::link::{Spot, find_at};
 use super::{Mouse, find_mice};
 use crate::engine::action::MacroMode;
 use crate::engine::macros::{self, MacroHandle};
@@ -47,6 +53,13 @@ pub type Focus = Arc<Mutex<Option<String>>>;
 /// Look for a mouse this often while none is connected. Not much more often: a
 /// sleeping LIGHTSPEED mouse pinged every 150 ms never stays asleep (measured).
 const DISCOVERY: Duration = Duration::from_secs(3);
+/// While the mouse sleeps, a moving cursor is a good reason to ask it at once: at first
+/// this long after the last question, then less and less often (another mouse is in use).
+const HINT_FIRST: Duration = Duration::from_millis(250);
+/// A mouse that sleeps may also have moved to a cable or another receiver: looked for
+/// there on another thread, this long after it fell asleep, then this often.
+const ELSEWHERE_FIRST: Duration = Duration::from_secs(5);
+const ELSEWHERE_EVERY: Duration = Duration::from_secs(15);
 /// Once a mouse was seen, only its own place is checked, except one round in this
 /// many, which searches every receiver (the mouse may have moved to a cable…).
 const FULL_SEARCH: u32 = 5;
@@ -54,14 +67,21 @@ const BATTERY_EVERY: Duration = Duration::from_secs(60);
 /// The profile button may change the active profile at any time.
 const PROFILE_EVERY: Duration = Duration::from_secs(2);
 const GHUB_EVERY: Duration = Duration::from_secs(5);
+/// How long the macros get to let go of their keys when G Nexus stops.
+const MACRO_STOP: Duration = Duration::from_millis(500);
 /// Frame interval of the software gradient (a slow drift: 10 frames / s is smooth enough).
 const FRAME: Duration = Duration::from_millis(100);
 const GHUB_OPEN: &str =
     "G HUB est ouvert : il reprendrait la main sur la souris. Fermez-le, puis réessayez.";
-/// Consecutive failed requests before the mouse counts as gone (asleep, out of range…).
+const ASLEEP: &str = "La souris est en veille ou éteinte : bougez-la, puis réessayez.";
+const NO_MOUSE: &str = "Aucune souris connectée.";
+/// Consecutive unanswered requests, without a word from the mouse meanwhile (a late answer
+/// is an answer), before it counts as asleep (or off, out of range…).
 const MAX_FAILURES: u32 = 3;
 /// In real time: how long to wait for a button event per loop turn.
 const EVENT_WAIT: Duration = Duration::from_millis(8);
+/// The same while it sleeps (an event still ends the wait at once).
+const EVENT_WAIT_ASLEEP: Duration = Duration::from_millis(40);
 const FOCUS_EVERY: Duration = Duration::from_millis(400);
 const HOST_ON: &str = "Les profils intégrés sont désactivés : réactivez-les d'abord (Paramètres avancés › Profils intégrés).";
 /// MouseButtonSpy: buttons reported as events, remappable (G HUB's real-time mode).
@@ -70,6 +90,8 @@ const BUTTON_SPY: u16 = 0x8110;
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct MouseStatus {
     pub connected: bool,
+    /// Known but silent: asleep, switched off or out of range (the rest is what it last said).
+    pub asleep: bool,
     pub name: String,
     pub battery: Option<u8>,
     pub charging: bool,
@@ -142,6 +164,8 @@ pub enum MouseCommand {
     SetSoftDefault(usize),
     /// "Tester partout": this profile in every application until `None`.
     PinSoft(Option<usize>),
+    /// The configuration files were replaced (import): read them again.
+    Reload,
 }
 
 pub struct MouseWorker {
@@ -154,6 +178,10 @@ pub struct MouseWorker {
     cfg: HostFile,
     /// "Tester partout" (not saved: G13 Studio starts without it).
     pinned: Option<usize>,
+    /// Folder of the configuration files (`None`: nothing is read or saved).
+    dir: Option<PathBuf>,
+    /// Where the mouse cursor is, if the system says ([`crate::platform::cursor_position`]).
+    cursor: fn() -> Option<(i32, i32)>,
 }
 
 impl MouseWorker {
@@ -164,15 +192,18 @@ impl MouseWorker {
         injector: Arc<dyn InputInjector>,
         focus: Focus,
     ) -> std::io::Result<JoinHandle<()>> {
+        let dir = crate::profiles::store::default_dir().and_then(|p| p.parent().map(Path::to_path_buf));
         let mut w = Self {
             commands,
             publish: Box::new(publish),
+            ghub: GhubWatch::spawn(shutdown.clone()),
             shutdown,
-            ghub: GhubWatch::new(),
             injector,
             focus,
-            cfg: HostFile::load(),
+            cfg: HostFile::load(dir.as_deref()),
             pinned: None,
+            dir,
+            cursor: crate::platform::cursor_position,
         };
         thread::Builder::new()
             .name("mouse".into())
@@ -227,12 +258,17 @@ impl MouseWorker {
                 Some(m) => {
                     log::info!("mouse connected: {} ({:04X})", m.name, m.product_id);
                     announced = false;
-                    last = Some(m.spot.clone());
+                    let spot = m.spot.clone();
+                    let end = self.session(m);
+                    // it answered from another place: search them all
+                    last = (end != End::Elsewhere).then_some(spot);
                     round = 0;
-                    self.session(m);
-                    log::info!("mouse disconnected (asleep, off or unplugged)");
+                    log::info!("mouse disconnected");
                     let st = self.absent();
                     (self.publish)(st);
+                    if end == End::Elsewhere {
+                        continue;
+                    }
                 }
                 None if !announced => {
                     announced = true;
@@ -241,43 +277,75 @@ impl MouseWorker {
                 }
                 None => {}
             }
-            // commands sent while no mouse is there: only G13 Studio's profiles can change
-            let mut edited = false;
-            while let Ok(c) = self.commands.try_recv() {
-                edited |= self.edit_soft(&c).is_some();
-            }
-            if edited {
-                let st = self.absent();
-                (self.publish)(st);
-            }
-            if self.nap(DISCOVERY) {
+            if self.wait_absent(DISCOVERY) {
                 return;
             }
         }
     }
 
-    /// Status while no mouse is there (G13 Studio's profiles can still be edited).
-    fn absent(&mut self) -> MouseStatus {
-        MouseStatus {
-            ghub_running: self.ghub.running(),
-            host: self.cfg.host,
-            soft_profiles: self.cfg.profiles.clone(),
-            soft_default: self.cfg.default,
-            soft_pinned: self.pinned,
-            ..MouseStatus::default()
+    /// Wait before the next search, carrying out the commands possible without a mouse
+    /// (G13 Studio's profiles). `true`: stopping.
+    fn wait_absent(&mut self, d: Duration) -> bool {
+        let end = Instant::now() + d;
+        while Instant::now() < end {
+            if self.stopping() {
+                return true;
+            }
+            let c = match self.commands.recv_timeout(Duration::from_millis(100)) {
+                Ok(c) => c,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return true,
+            };
+            let r = match &c {
+                MouseCommand::Preview { .. } | MouseCommand::Revert => continue,
+                MouseCommand::Reload => {
+                    self.reload();
+                    Ok(String::new())
+                }
+                c => self.edit_soft(c).unwrap_or_else(|| Err(NO_MOUSE.into())),
+            };
+            let mut st = self.absent();
+            outcome(&mut st, r);
+            (self.publish)(st);
         }
+        self.stopping()
     }
 
-    /// Status read from the mouse, plus the real-time part.
-    fn status(&mut self, s: &mut Session, ghub_running: bool) -> MouseStatus {
-        let mut st = s.read_status(ghub_running);
+    /// The configuration files were replaced: use the new ones.
+    fn reload(&mut self) {
+        self.cfg = HostFile::load(self.dir.as_deref());
+        self.pinned = None;
+    }
+
+    /// G13 Studio's part of the status.
+    fn fill(&self, st: &mut MouseStatus) {
         st.host = self.cfg.host;
         st.soft_profiles = self.cfg.profiles.clone();
         st.soft_default = self.cfg.default;
         st.soft_pinned = self.pinned;
+    }
+
+    /// Status while no mouse is there (G13 Studio's profiles can still be edited).
+    fn absent(&self) -> MouseStatus {
+        let mut st = MouseStatus { ghub_running: self.ghub.seen(), ..MouseStatus::default() };
+        self.fill(&mut st);
+        st
+    }
+
+    /// Status read from the mouse, plus the real-time part. While the mouse sleeps, what
+    /// it said last (`prev`).
+    fn status(&mut self, s: &mut Session, prev: &MouseStatus, ghub_running: bool) -> MouseStatus {
+        let mut st = if s.asleep { prev.clone() } else { s.read_status(ghub_running) };
+        // it may have fallen asleep while it was being read
+        if s.asleep && prev.connected {
+            st = MouseStatus { ghub_running, message: None, error: false, ..prev.clone() };
+        }
+        st.asleep = s.asleep;
+        st.pressed = s.pressed();
+        self.fill(&mut st);
+        st.soft_active = s.host.as_ref().map(|h| h.active);
         if let Some(h) = &s.host {
-            st.soft_active = Some(h.active);
-            st.settings = self.cfg.profiles.get(h.active).map(|p| p.settings.clone());
+            st.settings = Some(h.profile.settings.clone());
         }
         st
     }
@@ -339,53 +407,105 @@ impl MouseWorker {
             _ => return None,
         };
         if r.is_ok() {
-            self.cfg.save();
+            self.cfg.save(self.dir.as_deref());
         }
         Some(r)
     }
 
-    fn session(&mut self, m: Mouse) {
-        let Some(s) = Session::open(m) else { return };
-        let mut s = s;
-        s.backup_once();
-        if self.cfg.host && !self.cfg.profiles.is_empty() {
-            let exe = self.focus_exe();
-            let choice = (self.cfg.default, self.pinned);
-            if let Err(e) = s.enter_host(&self.cfg.profiles, exe, self.injector.clone(), choice) {
-                log::warn!("mouse: real time: {e}");
-            }
+    /// Publish the outcome of a command, once: the next status no longer carries it.
+    fn say(&self, status: &mut MouseStatus, r: Result<String, String>) {
+        outcome(status, r);
+        (self.publish)(status.clone());
+        status.message = None;
+        status.error = false;
+    }
+
+    /// Real time on if it is wanted (`mouse-profiles.json`) and not on yet.
+    fn want_host(&mut self, s: &mut Session) {
+        if !self.cfg.host || self.cfg.profiles.is_empty() || s.host.is_some() || s.no_spy {
+            return;
         }
-        let ghub = self.ghub.running();
-        let mut status = self.status(&mut s, ghub);
+        let exe = self.focus_exe();
+        let choice = (self.cfg.default, self.pinned);
+        // tried again every PROFILE_EVERY: said once
+        match s.enter_host(&self.cfg.profiles, exe, self.injector.clone(), choice) {
+            Err(e) if s.host_error.as_ref() != Some(&e) => {
+                log::warn!("mouse: real time: {e}");
+                s.host_error = Some(e);
+            }
+            Err(_) => {}
+            Ok(()) => s.host_error = None,
+        }
+    }
+
+    fn session(&mut self, m: Mouse) -> End {
+        let place = m.spot.path.clone();
+        let Some(mut s) = Session::open(m, self.dir.clone()) else { return End::Gone };
+        s.backup_once();
+        // the buttons first; what is only shown is read afterwards
+        self.want_host(&mut s);
+        s.load_details();
+        let ghub = self.ghub.seen();
+        let mut status = self.status(&mut s, &MouseStatus::default(), ghub);
         (self.publish)(status.clone());
 
         let (mut battery_at, mut profile_at, mut ghub_at) =
             (Instant::now(), Instant::now(), Instant::now());
         let (mut focus_at, mut frame_at) = (Instant::now(), Instant::now());
+        let mut nap: Option<Nap> = None;
         loop {
             if self.stopping() {
                 // never leave the mouse on a preview or in real time: back to its own profile
-                s.leave_host(&*self.injector, &self.cfg.profiles);
+                s.stop_macros();
+                s.leave_host();
                 s.revert_live();
-                return;
+                return End::Gone;
             }
-            if s.failures >= MAX_FAILURES {
-                // gone: whatever its buttons held is let go
-                s.release_held(&*self.injector, &self.cfg.profiles);
-                return;
+            if s.link.gone() {
+                // the receiver itself is gone: whatever the buttons held is let go
+                log::info!("mouse: receiver or cable unplugged");
+                s.release_held(true);
+                return End::Gone;
             }
-            if s.host.is_some() {
+            if s.asleep && nap.is_none() {
+                log::info!("mouse asleep, off or out of range");
+                s.release_held(true);
+                nap = Some(Nap::new(&s, (self.cursor)()));
+                status = self.status(&mut s, &status, status.ghub_running);
+                (self.publish)(status.clone());
+            }
+            if s.host.is_some() || s.asleep {
                 let before = s.host.as_ref().map(|h| h.active);
-                s.pump(&*self.injector, &self.cfg.profiles, EVENT_WAIT);
+                s.pump(&self.cfg.profiles, if s.asleep { EVENT_WAIT_ASLEEP } else { EVENT_WAIT });
                 if s.host.as_ref().map(|h| h.active) != before {
-                    status = self.status(&mut s, status.ghub_running);
+                    status = self.status(&mut s, &status, status.ghub_running);
                     (self.publish)(status.clone());
                 } else if s.pressed() != status.pressed {
                     status.pressed = s.pressed();
                     (self.publish)(status.clone());
                 }
             }
-            let wait = if s.host.is_some() {
+            if let Some(n) = &mut nap {
+                if n.elsewhere(&place) {
+                    log::info!("mouse: found at another place");
+                    return End::Elsewhere;
+                }
+                let spoke = s.link.heard() != n.heard;
+                if (spoke || (n.ask((self.cursor)()) && s.probe())) && s.wake() {
+                    log::info!(
+                        "mouse awake after {:.1} s ({})",
+                        n.since.elapsed().as_secs_f32(),
+                        if spoke { "it spoke, or answered late" } else { "it answered" }
+                    );
+                    nap = None;
+                    self.want_host(&mut s);
+                    status = self.status(&mut s, &status, status.ghub_running);
+                    (self.publish)(status.clone());
+                } else if spoke {
+                    n.heard = s.link.heard();
+                }
+            }
+            let wait = if s.host.is_some() || s.asleep {
                 Duration::ZERO
             } else if s.animating() {
                 FRAME
@@ -397,7 +517,12 @@ impl MouseWorker {
             let mut cmds: Vec<MouseCommand> = Vec::new();
             match first {
                 Ok(c) => cmds.push(c),
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    s.stop_macros();
+                    s.leave_host();
+                    s.revert_live();
+                    return End::Gone;
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
             cmds.extend(self.commands.try_iter());
@@ -411,7 +536,32 @@ impl MouseWorker {
                 kept.push(c);
             }
             for cmd in kept {
+                let needs_mouse = matches!(
+                    cmd,
+                    MouseCommand::Apply { .. }
+                        | MouseCommand::Select(_)
+                        | MouseCommand::SetEnabled { .. }
+                        | MouseCommand::SetHost(_)
+                );
+                if needs_mouse && s.asleep && !(s.probe() && s.wake()) {
+                    self.say(&mut status, Err(ASLEEP.into()));
+                    continue;
+                }
                 match cmd {
+                    MouseCommand::Reload => {
+                        self.reload();
+                        s.soft = load_soft(self.dir.as_deref());
+                        if s.host.is_some() && (!self.cfg.host || self.cfg.profiles.is_empty()) {
+                            s.leave_host();
+                        } else if s.host.is_some() {
+                            s.set_choice(self.cfg.default, self.pinned);
+                            s.soft_changed(&self.cfg.profiles, true);
+                        } else {
+                            self.want_host(&mut s);
+                        }
+                        status = self.status(&mut s, &status, status.ghub_running);
+                        (self.publish)(status.clone());
+                    }
                     MouseCommand::Preview { lighting, dpi } => {
                         if let Err(e) = s.preview(&lighting, dpi) {
                             log::warn!("mouse preview: {e}");
@@ -419,12 +569,11 @@ impl MouseWorker {
                     }
                     MouseCommand::Revert => {
                         if s.host.is_some() {
-                            s.reapply(&*self.injector, &self.cfg.profiles);
+                            s.reapply(&self.cfg.profiles);
                         } else {
                             s.revert_live();
                         }
-                        let keep = status.ghub_running;
-                        status = self.status(&mut s, keep);
+                        status = self.status(&mut s, &status, status.ghub_running);
                         (self.publish)(status.clone());
                     }
                     MouseCommand::SetHost(on) => {
@@ -446,22 +595,15 @@ impl MouseWorker {
                             s.enter_host(&self.cfg.profiles, exe, self.injector.clone(), choice)
                                 .map(|()| "Temps réel : G13 Studio pilote la souris".to_string())
                         } else {
-                            s.leave_host(&*self.injector, &self.cfg.profiles);
+                            s.leave_host();
                             Ok("Profils intégrés de la souris réactivés".to_string())
                         };
                         if r.is_ok() {
                             self.cfg.host = on;
-                            self.cfg.save();
+                            self.cfg.save(self.dir.as_deref());
                         }
-                        status = self.status(&mut s, ghub);
-                        match r {
-                            Ok(m) => status.message = Some(m),
-                            Err(e) => {
-                                status.message = Some(e);
-                                status.error = true;
-                            }
-                        }
-                        (self.publish)(status.clone());
+                        status = self.status(&mut s, &status, ghub);
+                        self.say(&mut status, r);
                     }
                     c @ (MouseCommand::SaveSoft { .. }
                     | MouseCommand::DeleteSoft(_)
@@ -477,39 +619,25 @@ impl MouseWorker {
                         };
                         let r = save.and_then(|()| self.edit_soft(&c).unwrap_or(Ok(String::new())));
                         if r.is_ok() && s.host.is_some() {
-                            let edited = match &c {
-                                MouseCommand::SaveSoft { index: Some(i), .. } => Some(*i),
-                                _ => None,
-                            };
+                            let active = s.host.as_ref().map(|h| h.active);
+                            let edited = removed.is_some()
+                                || matches!(&c, MouseCommand::SaveSoft { index: Some(i), .. } if Some(*i) == active);
                             s.set_choice(self.cfg.default, self.pinned);
-                            s.soft_changed(&*self.injector, &self.cfg.profiles, edited, removed);
+                            s.soft_changed(&self.cfg.profiles, edited);
                         }
-                        status = self.status(&mut s, status.ghub_running);
-                        match r {
-                            Ok(m) => status.message = Some(m),
-                            Err(e) => {
-                                status.message = Some(e);
-                                status.error = true;
-                            }
-                        }
-                        (self.publish)(status.clone());
+                        status = self.status(&mut s, &status, status.ghub_running);
+                        self.say(&mut status, r);
                     }
                     MouseCommand::Select(_) | MouseCommand::SetEnabled { .. } | MouseCommand::Apply { .. }
                         if s.host.is_some() =>
                     {
-                        status.message = Some(HOST_ON.to_string());
-                        status.error = true;
-                        (self.publish)(status.clone());
+                        self.say(&mut status, Err(HOST_ON.to_string()));
                     }
                     MouseCommand::Select(sector) => {
                         let ghub = self.ghub.running();
                         let r = s.select(sector);
-                        status = self.status(&mut s, ghub);
-                        if let Err(e) = r {
-                            status.message = Some(e);
-                            status.error = true;
-                        }
-                        (self.publish)(status.clone());
+                        status = self.status(&mut s, &status, ghub);
+                        self.say(&mut status, r.map(|()| String::new()));
                     }
                     MouseCommand::SetEnabled { sector, enabled } => {
                         let ghub = self.ghub.running();
@@ -518,12 +646,8 @@ impl MouseWorker {
                         } else {
                             s.set_enabled(sector, enabled)
                         };
-                        status = self.status(&mut s, ghub);
-                        if let Err(e) = r {
-                            status.message = Some(e);
-                            status.error = true;
-                        }
-                        (self.publish)(status.clone());
+                        status = self.status(&mut s, &status, ghub);
+                        self.say(&mut status, r.map(|()| String::new()));
                     }
                     MouseCommand::Apply {
                         sector,
@@ -531,21 +655,16 @@ impl MouseWorker {
                     } => {
                         let ghub = self.ghub.running();
                         let r = s.apply(sector, &new, ghub);
-                        status = self.status(&mut s, ghub);
-                        match r {
-                            Ok(msg) => status.message = Some(msg),
-                            Err(e) => {
-                                log::warn!("mouse: {e}");
-                                status.message = Some(e);
-                                status.error = true;
-                            }
+                        status = self.status(&mut s, &status, ghub);
+                        if let Err(e) = &r {
+                            log::warn!("mouse: {e}");
                         }
-                        (self.publish)(status.clone());
+                        self.say(&mut status, r);
                     }
                 }
             }
             let now = Instant::now();
-            if s.animating() && !status.ghub_running && now >= frame_at {
+            if s.animating() && !s.asleep && !status.ghub_running && now >= frame_at {
                 frame_at = now + FRAME;
                 s.draw_frame();
             }
@@ -553,30 +672,41 @@ impl MouseWorker {
             if s.host.is_some() && now >= focus_at {
                 focus_at = now + FOCUS_EVERY;
                 let exe = self.focus_exe();
-                if s.focus_changed(&*self.injector, &self.cfg.profiles, exe) {
-                    status = self.status(&mut s, status.ghub_running);
+                if s.focus_changed(&self.cfg.profiles, exe) {
+                    status = self.status(&mut s, &status, status.ghub_running);
                     changed = true;
                 }
             }
             if now >= ghub_at {
                 ghub_at = now + GHUB_EVERY;
-                let g = self.ghub.running();
+                let g = self.ghub.seen();
                 changed |= g != status.ghub_running;
                 status.ghub_running = g;
             }
-            if now >= profile_at {
+            if !s.asleep && now >= profile_at {
                 profile_at = now + PROFILE_EVERY;
-                if let Some(p) = s.current_profile()
-                    && p != status.profile
+                let p = s.poll_profile();
+                if s.host.is_some() && !status.ghub_running {
+                    // back in its own memory (switched off and on, another program), or
+                    // its buttons could not be set: they would do nothing
+                    if s.dirty || p.is_some_and(|p| p != 0) {
+                        log::info!("mouse: real time set again");
+                        if let Err(e) = s.resync() {
+                            log::warn!("mouse: real time: {e}");
+                        }
+                    }
+                } else if s.host.is_none() && !status.ghub_running {
+                    self.want_host(&mut s);
+                }
+                if s.host.as_ref().map(|h| h.active) != status.soft_active
+                    || (s.host.is_none() && p.is_some_and(|p| p != status.profile))
                 {
                     // switched with the mouse's profile button (or by another program)
-                    let keep = (status.message.take(), status.error);
-                    status = self.status(&mut s, status.ghub_running);
-                    (status.message, status.error) = keep;
+                    status = self.status(&mut s, &status, status.ghub_running);
                     changed = true;
                 }
             }
-            if now >= battery_at {
+            if !s.asleep && now >= battery_at {
                 battery_at = now + BATTERY_EVERY;
                 if let Some((pct, chg)) = s.battery() {
                     changed |= status.battery != Some(pct) || status.charging != chg;
@@ -591,6 +721,102 @@ impl MouseWorker {
     }
 }
 
+/// Why a session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Receiver or cable unplugged, or G13 Studio stops.
+    Gone,
+    /// The mouse answers from another receiver or cable.
+    Elsewhere,
+}
+
+/// The mouse sleeps: when to ask whether it is awake again.
+struct Nap {
+    since: Instant,
+    /// [`Link::heard`] when it fell asleep: anything more, and it is awake.
+    heard: u64,
+    ask_at: Instant,
+    asked: Instant,
+    cursor: Option<(i32, i32)>,
+    moved: Instant,
+    hint_after: Duration,
+    search_at: Instant,
+    search: Option<Receiver<bool>>,
+}
+
+impl Nap {
+    fn new(s: &Session, cursor: Option<(i32, i32)>) -> Self {
+        let now = Instant::now();
+        Self {
+            since: now,
+            heard: s.link.heard(),
+            ask_at: now + DISCOVERY,
+            asked: now,
+            cursor,
+            moved: now,
+            hint_after: HINT_FIRST,
+            search_at: now + ELSEWHERE_FIRST,
+            search: None,
+        }
+    }
+
+    /// Ask the mouse now? Every [`DISCOVERY`], and as soon as the cursor moves.
+    fn ask(&mut self, cursor: Option<(i32, i32)>) -> bool {
+        let now = Instant::now();
+        let moved = cursor != self.cursor;
+        if moved {
+            if now.duration_since(self.moved) > DISCOVERY {
+                self.hint_after = HINT_FIRST;
+            }
+            self.moved = now;
+            self.cursor = cursor;
+        }
+        let hint = moved && now.duration_since(self.asked) >= self.hint_after;
+        if hint {
+            self.hint_after = (self.hint_after * 2).min(DISCOVERY);
+        } else if now < self.ask_at {
+            return false;
+        }
+        self.asked = now;
+        self.ask_at = now + DISCOVERY;
+        true
+    }
+
+    /// Did the mouse turn up on another cable or receiver? (`place`: ours, left alone.)
+    /// Searched on another thread: it takes seconds, and a press here must not wait.
+    fn elsewhere(&mut self, place: &CString) -> bool {
+        if let Some(rx) = &self.search {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.search = None;
+                    return found;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.search = None,
+            }
+        } else if Instant::now() >= self.search_at {
+            self.search_at = Instant::now() + ELSEWHERE_EVERY;
+            let (tx, rx) = channel();
+            let place = place.clone();
+            let spawned = thread::Builder::new().name("mouse-search".into()).spawn(move || {
+                let found = HidApi::new().is_ok_and(|api| !find_mice_except(&api, Some(&place)).is_empty());
+                let _ = tx.send(found);
+            });
+            self.search = spawned.is_ok().then_some(rx);
+        }
+        false
+    }
+}
+
+/// Outcome of a command, for the GUI (an empty message shows nothing).
+fn outcome(st: &mut MouseStatus, r: Result<String, String>) {
+    st.error = r.is_err();
+    st.message = match r {
+        Ok(m) if m.is_empty() => None,
+        Ok(m) | Err(m) => Some(m),
+    };
+}
+
 /// Per lighting cluster: its (effect index, effect id) list.
 type RgbZones = Vec<(u8, Vec<(u8, u16)>)>;
 
@@ -603,7 +829,30 @@ struct Session {
     dpi_index: Option<u8>,
     battery_index: Option<u8>,
     dpi_range: (u16, u16, u16),
+    /// Report rate feature index.
+    rate_index: Option<u8>,
+    /// Consecutive unanswered requests; at [`MAX_FAILURES`] the mouse counts as asleep.
     failures: u32,
+    /// [`Link::heard`] when `failures` was last brought up to date.
+    heard: u64,
+    /// Nothing came within [`link::PATIENT_TIMEOUT`]: the next requests wait less.
+    silent: bool,
+    /// Unanswered requests since the start.
+    missed: u32,
+    /// The mouse does not answer: nothing is sent any more, except [`Session::probe`].
+    asleep: bool,
+    /// DPI range, lighting zones, factory profile: read ([`Session::load_details`]).
+    details: bool,
+    /// The mouse does not report its buttons: real time is impossible.
+    no_spy: bool,
+    /// Why real time could not be turned on, as last logged.
+    host_error: Option<String>,
+    /// Real time: the mouse may not have the buttons of the profile in use.
+    dirty: bool,
+    /// Effects of the buttons that need requests to the mouse, or another profile.
+    todo: VecDeque<Effect>,
+    /// Folder of the configuration files.
+    dir: Option<PathBuf>,
     /// RGB effects feature index and, per cluster, (effect index, effect id).
     rgb: Option<(u8, RgbZones)>,
     /// We hold software control of the lighting (a preview is shown).
@@ -628,15 +877,54 @@ struct Session {
 }
 
 impl Session {
-    fn open(m: Mouse) -> Option<Self> {
+    fn open(m: Mouse, dir: Option<PathBuf>) -> Option<Self> {
         let link = m.link;
         let oi = link.feature(f::ONBOARD_PROFILES)?;
         let info = OnboardInfo::parse(&link.call(oi, 0, &[]).ok()?);
-        let dpi_index = link.feature(f::ADJUSTABLE_DPI);
-        let battery_index = link.feature(f::UNIFIED_BATTERY);
-        let mut dpi_range = (100, 25600, 50);
-        if let Some(i) = dpi_index
-            && let Ok(d) = link.call(i, 1, &[0])
+        let soft = load_soft(dir.as_deref());
+        Some(Self {
+            dpi_index: link.feature(f::ADJUSTABLE_DPI),
+            battery_index: link.feature(f::UNIFIED_BATTERY),
+            rate_index: link.feature(f::REPORT_RATE),
+            link,
+            name: m.name,
+            oi,
+            info,
+            dpi_range: (100, 25600, 50),
+            failures: 0,
+            heard: 0,
+            silent: false,
+            missed: 0,
+            asleep: false,
+            details: false,
+            no_spy: false,
+            host_error: None,
+            dirty: false,
+            todo: VecDeque::new(),
+            dir,
+            rgb: None,
+            rgb_claimed: false,
+            dpi_live: false,
+            factory: None,
+            per_led: None,
+            per_led_on: false,
+            anim: soft.clone(),
+            soft,
+            host: None,
+            onboard_cache: Vec::new(),
+            anim_start: Instant::now(),
+        })
+    }
+
+    /// What showing and saving settings needs (about 80 requests, over a second): the
+    /// buttons already work meanwhile. Read again at the next wake if the mouse fell asleep.
+    fn load_details(&mut self) {
+        if self.details {
+            return;
+        }
+        let missed = self.missed;
+        if let Some(i) = self.dpi_index
+            && let Ok(d) = self.call(i, 1, &[0])
         {
             let words: Vec<u16> = d[1..]
                 .chunks(2)
@@ -645,64 +933,54 @@ impl Session {
                 .collect();
             let list = f::dpi_list(&words);
             if let Some(DpiChoice::Range { min, max, step }) = list.first() {
-                dpi_range = (*min, *max, *step);
+                self.dpi_range = (*min, *max, *step);
             } else if let (Some(DpiChoice::Value(a)), Some(DpiChoice::Value(b))) =
                 (list.first(), list.last())
             {
-                dpi_range = (*a, *b, 1);
+                self.dpi_range = (*a, *b, 1);
             }
         }
-        let rgb = link.feature(f::RGB_EFFECTS).and_then(|i| {
-            let clusters = link.call(i, 0, &[0xFF, 0xFF, 0x00]).ok()?[2];
-            let mut zones = Vec::new();
-            for c in 0..clusters {
-                let n = link.call(i, 0, &[c, 0xFF, 0x00]).ok()?[4];
-                let effects = (0..n)
-                    .filter_map(|e| {
-                        link.call(i, 0, &[c, e, 0x00])
-                            .ok()
-                            .map(|d| (e, u16::from_be_bytes([d[2], d[3]])))
-                    })
-                    .collect();
-                zones.push((c, effects));
-            }
-            Some((i, zones))
-        });
-        let per_led = link_per_led(&link);
+        self.rgb = self.read_rgb();
+        self.per_led = self.read_per_led();
         // the factory profile is the first ROM sector that holds one (0x0101 on the G502 X PLUS)
-        let factory = [f::rom_sector(1), f::rom_sector(0)]
-            .into_iter()
-            .find_map(|s| {
-                let p =
-                    Profile::parse(&link.read_sector(oi, s, info.sector_size).ok()?, false).ok()?;
-                (p.custom_animation() != 0 || p.dpi(0).is_some_and(|d| (100..=26000).contains(&d)))
-                    .then_some(p)
-            });
-        Some(Self {
-            link,
-            name: m.name,
-            oi,
-            info,
-            dpi_index,
-            battery_index,
-            dpi_range,
-            failures: 0,
-            rgb,
-            rgb_claimed: false,
-            dpi_live: false,
-            factory,
-            per_led,
-            per_led_on: false,
-            soft: load_soft(),
-            host: None,
-            onboard_cache: Vec::new(),
-            anim: None,
-            anim_start: Instant::now(),
-        })
-        .map(|mut s: Self| {
-            s.anim = s.soft.clone();
-            s
-        })
+        self.factory = [f::rom_sector(1), f::rom_sector(0)].into_iter().find_map(|sector| {
+            let p = Profile::parse(&self.read_sector(sector).ok()?, false).ok()?;
+            (p.custom_animation() != 0 || p.dpi(0).is_some_and(|d| (100..=26000).contains(&d))).then_some(p)
+        });
+        self.details = self.missed == missed && !self.asleep;
+    }
+
+    fn read_rgb(&mut self) -> Option<(u8, RgbZones)> {
+        let i = self.feature(f::RGB_EFFECTS)?;
+        let clusters = self.call(i, 0, &[0xFF, 0xFF, 0x00]).ok()?[2];
+        let mut zones = Vec::new();
+        for c in 0..clusters {
+            let n = self.call(i, 0, &[c, 0xFF, 0x00]).ok()?[4];
+            let effects = (0..n)
+                .filter_map(|e| {
+                    self.call(i, 0, &[c, e, 0x00]).ok().map(|d| (e, u16::from_be_bytes([d[2], d[3]])))
+                })
+                .collect();
+            zones.push((c, effects));
+        }
+        Some((i, zones))
+    }
+
+    fn read_per_led(&mut self) -> Option<(u8, Vec<u8>)> {
+        let i = self.feature(per_led::FEATURE)?;
+        let ids = per_led::led_ids(&self.call(i, per_led::FN_INFO, &[0, 0]).ok()?);
+        (!ids.is_empty()).then_some((i, ids))
+    }
+
+    /// Index of feature `id`, if the mouse has it.
+    fn feature(&mut self, id: u16) -> Option<u8> {
+        let d = self.call(0, 0, &id.to_be_bytes()).ok()?;
+        f::root_get_feature(&d).map(|r| r.index)
+    }
+
+    fn read_sector(&mut self, sector: u16) -> Result<Vec<u8>, String> {
+        let (oi, size) = (self.oi, self.info.sector_size);
+        link::read_sector(size, sector, |p| self.call(oi, 5, p))
     }
 
     fn animating(&self) -> bool {
@@ -825,111 +1103,205 @@ impl Session {
         if self.host.is_some() {
             return Ok(());
         }
-        let si = self
-            .link
-            .feature(BUTTON_SPY)
-            .ok_or("cette souris ne signale pas ses boutons (0x8110) : temps réel impossible")?;
+        let missed = self.missed;
+        let Some(si) = self.feature(BUTTON_SPY) else {
+            self.no_spy = self.missed == missed && !self.asleep;
+            return Err("cette souris ne signale pas ses boutons (0x8110) : temps réel impossible".into());
+        };
         let active = host::choose(profiles, exe.as_deref(), default, pinned);
-        let p = profiles.get(active).ok_or("aucun profil G13 Studio")?;
+        let p = profiles.get(active).ok_or("aucun profil G13 Studio")?.clone();
         self.call(self.oi, 1, &[2])?;
         self.host = Some(HostRun {
             si,
             active,
+            count: profiles.len(),
             exe,
             state: HostState::new(&p.settings),
+            profile: p,
             inj,
             macros: Vec::new(),
             default,
             pinned,
         });
-        let r = self.apply_soft(&p.settings).and_then(|()| self.call(si, 1, &[]).map(drop));
-        if let Err(e) = r {
+        if let Err(e) = self.take_buttons() {
             self.host = None;
             let _ = self.call(si, 4, &host::IDENTITY);
             let _ = self.call(self.oi, 1, &[1]);
             return Err(e);
         }
         log::info!("mouse: real time on (profile {})", active + 1);
+        self.load_details();
+        self.show_profile();
         Ok(())
     }
 
-    /// Settings of a G13 Studio profile, in RAM: rate, DPI, lighting, remap table.
-    fn apply_soft(&mut self, s: &MouseSettings) -> Result<(), String> {
+    /// The buttons of the profile in use: remap table, then events.
+    fn take_buttons(&mut self) -> Result<(), String> {
+        self.set_remap()?;
         let Some(si) = self.host.as_ref().map(|h| h.si) else { return Ok(()) };
-        if let Some(i) = self.link.feature(f::REPORT_RATE) {
+        self.call(si, 1, &[]).map(drop)
+    }
+
+    /// Remap table of the profile in use. Tried twice; if the mouse does not take it,
+    /// [`Session::dirty`] has it sent again later (its buttons would do the wrong thing).
+    fn set_remap(&mut self) -> Result<(), String> {
+        let Some(h) = &self.host else { return Ok(()) };
+        let (si, table) = (h.si, host::remap_table(&h.profile.settings));
+        let r = self.call(si, 4, &table).or_else(|_| self.call(si, 4, &table)).map(drop);
+        self.dirty = r.is_err();
+        r
+    }
+
+    /// Rate, DPI and lighting of the profile in use, in RAM.
+    fn show_profile(&mut self) {
+        let Some(h) = &self.host else { return };
+        let s = h.profile.settings.clone();
+        let dpi = h.state.dpi(&s);
+        if let Some(i) = self.rate_index {
             let _ = self.call(i, 2, &[(1000 / s.report_rate_hz.max(125)) as u8]);
         }
-        let dpi = s.dpi.get(usize::from(s.default_slot)).copied();
-        self.preview(&s.lighting, dpi)?;
+        if let Err(e) = self.preview(&s.lighting, dpi)
+            && !self.asleep
+        {
+            log::warn!("mouse: lighting: {e}");
+        }
         self.dpi_live = false;
-        self.call(si, 4, &host::remap_table(s))?;
+    }
+
+    /// Real time set again in a mouse that may have lost it.
+    fn resync(&mut self) -> Result<(), String> {
+        if self.host.is_none() {
+            return Ok(());
+        }
+        if self.call(self.oi, 2, &[])?[0] != 2 {
+            log::info!("mouse: it was back in its own memory");
+            self.call(self.oi, 1, &[2])?;
+        }
+        self.take_buttons()?;
+        self.per_led_on = false;
+        self.rgb_claimed = false;
+        self.show_profile();
         Ok(())
     }
 
-    /// Let go of whatever the buttons hold (keys, clicks).
-    fn release_held(&mut self, inj: &dyn InputInjector, profiles: &[SoftProfile]) {
+    /// Is the sleeping mouse awake again?
+    fn probe(&mut self) -> bool {
+        self.request(0, 1, &[0, 0, 0x5A], link::PROBE_TIMEOUT).is_ok()
+    }
+
+    /// The mouse spoke or answered: talk to it again and put back what it may have lost.
+    /// `false`: it is still asleep.
+    fn wake(&mut self) -> bool {
+        self.asleep = false;
+        self.answered();
+        // just woken, it may miss the next request (measured): asked again at once
+        // (MAX_FAILURES misses put it back to sleep)
+        let _ = (0..MAX_FAILURES).any(|_| self.call(self.oi, 2, &[]).is_ok());
+        if self.asleep || self.link.gone() {
+            return false;
+        }
+        if self.host.is_some() {
+            if let Err(e) = self.resync() {
+                self.dirty = true;
+                log::warn!("mouse: real time: {e}");
+            }
+        } else {
+            self.per_led_on = false;
+            self.rgb_claimed = false;
+        }
+        self.load_details();
+        !self.asleep
+    }
+
+    /// Let go of whatever the buttons hold (keys, clicks, macros). `lost`: the mouse can
+    /// no longer say which buttons are down.
+    fn release_held(&mut self, lost: bool) {
+        self.todo.clear();
         let Some(h) = self.host.as_mut() else { return };
         // a cancelled macro releases whatever it pressed
         for m in h.macros.drain(..) {
             m.handle.cancel();
         }
-        if let Some(p) = profiles.get(h.active) {
-            for e in h.state.release_all(&p.settings) {
-                run_effect(inj, &e);
+        for e in h.state.release_all(&h.profile.settings) {
+            run_effect(&*h.inj, &e);
+        }
+        if lost {
+            h.state.mask = 0;
+        }
+    }
+
+    /// G Nexus stops: the macros must have let go of their keys before it ends.
+    fn stop_macros(&mut self) {
+        let Some(h) = self.host.as_mut() else { return };
+        for m in &h.macros {
+            m.handle.cancel();
+        }
+        let end = Instant::now() + MACRO_STOP;
+        for m in h.macros.drain(..) {
+            if !m.handle.wait(end.saturating_duration_since(Instant::now())) {
+                log::warn!("mouse: macro '{}' did not stop in time", m.name);
             }
         }
     }
 
     /// Back to the mouse's own memory (buttons, DPI, lighting of its profile).
-    fn leave_host(&mut self, inj: &dyn InputInjector, profiles: &[SoftProfile]) {
-        self.release_held(inj, profiles);
+    fn leave_host(&mut self) {
+        self.release_held(false);
         let Some(h) = self.host.take() else { return };
-        let _ = self.call(h.si, 2, &[]);
+        if self.asleep {
+            // asked patiently: left in real time, its buttons would be mute
+            self.asleep = self.request(0, 1, &[0, 0, 0x5A], link::PATIENT_TIMEOUT).is_err();
+            self.answered();
+        }
+        let r = self.call(h.si, 2, &[]);
         let _ = self.call(h.si, 4, &host::IDENTITY);
-        let _ = self.call(self.oi, 1, &[1]);
+        let r = r.and(self.call(self.oi, 1, &[1]));
         self.release_rgb();
         self.anim = self.soft.clone();
         self.dpi_live = false;
+        self.dirty = false;
         if let Some(p) = self.current_profile().filter(|&p| p != 0) {
             let _ = self.call(self.oi, 3, &[(p >> 8) as u8, p as u8]);
         }
-        log::info!("mouse: real time off");
+        match r {
+            Ok(_) => log::info!("mouse: real time off"),
+            Err(e) => log::warn!("mouse: real time off, but the mouse was not told: {e}"),
+        }
     }
 
     /// Switch to G13 Studio profile `i` (held buttons are let go first).
-    fn use_soft(&mut self, inj: &dyn InputInjector, profiles: &[SoftProfile], i: usize) {
-        let Some(p) = profiles.get(i) else { return };
-        self.release_held(inj, profiles);
-        if let Some(h) = self.host.as_mut() {
-            h.active = i;
-            h.state = HostState::new(&p.settings);
-        }
-        if let Err(e) = self.apply_soft(&p.settings) {
+    fn use_soft(&mut self, profiles: &[SoftProfile], i: usize) {
+        let Some(p) = profiles.get(i).cloned() else { return };
+        self.release_held(false);
+        let Some(h) = self.host.as_mut() else { return };
+        h.active = i;
+        h.count = profiles.len();
+        h.state.switch(&p.settings);
+        h.profile = p;
+        // while the mouse sleeps, `wake` sends all this
+        if let Err(e) = self.set_remap()
+            && !self.asleep
+        {
             log::warn!("mouse: profile {}: {e}", i + 1);
         }
+        self.show_profile();
     }
 
     /// The active profile again, as saved (drops a preview).
-    fn reapply(&mut self, inj: &dyn InputInjector, profiles: &[SoftProfile]) {
+    fn reapply(&mut self, profiles: &[SoftProfile]) {
         if let Some(i) = self.host.as_ref().map(|h| h.active) {
-            self.use_soft(inj, profiles, i);
+            self.use_soft(profiles, i);
         }
     }
 
-    /// The profiles were edited: re-apply the active one if it changed or moved.
-    fn soft_changed(
-        &mut self,
-        inj: &dyn InputInjector,
-        profiles: &[SoftProfile],
-        edited: Option<usize>,
-        removed: Option<usize>,
-    ) {
-        let Some(active) = self.host.as_ref().map(|h| h.active) else { return };
-        // a new or edited profile may now be the one of the application in the foreground
-        let Some(h) = self.host.as_ref() else { return };
+    /// The profiles were edited: a new or edited one may now be the one of the application
+    /// in the foreground. `edited`: the active one changed or moved, apply it again.
+    fn soft_changed(&mut self, profiles: &[SoftProfile], edited: bool) {
+        let Some(h) = self.host.as_mut() else { return };
+        h.count = profiles.len();
         let want = host::choose(profiles, h.exe.as_deref(), h.default, h.pinned);
-        if want != active || edited == Some(active) || removed.is_some() {
-            self.use_soft(inj, profiles, want);
+        if want != h.active || edited {
+            self.use_soft(profiles, want);
         }
     }
 
@@ -942,7 +1314,7 @@ impl Session {
     }
 
     /// The foreground application changed: its profile (true if another one is used now).
-    fn focus_changed(&mut self, inj: &dyn InputInjector, profiles: &[SoftProfile], exe: Option<String>) -> bool {
+    fn focus_changed(&mut self, profiles: &[SoftProfile], exe: Option<String>) -> bool {
         let Some(h) = self.host.as_mut() else { return false };
         if h.exe == exe {
             return false;
@@ -952,7 +1324,7 @@ impl Session {
         if want == h.active {
             return false;
         }
-        self.use_soft(inj, profiles, want);
+        self.use_soft(profiles, want);
         true
     }
 
@@ -967,87 +1339,84 @@ impl Session {
             .collect()
     }
 
-    /// A macro button pressed: start (or, in toggle mode, stop) its macro, like the G13 does.
-    fn macro_down(&mut self, name: &str, dto: &crate::profiles::format::MacroDto) {
-        let Some(h) = self.host.as_mut() else { return };
-        h.macros.retain(|m| !m.handle.is_finished());
-        let mac = match macro_from_dto(name, dto) {
-            Ok(m) => m,
-            Err(e) => return log::warn!("mouse: {e}"),
-        };
-        let (looping, held, toggle) = match mac.mode {
-            MacroMode::Once if h.macros.iter().any(|m| m.name == name) => return,
-            MacroMode::Once => (false, false, false),
-            MacroMode::RepeatWhileHeld => (true, true, false),
-            MacroMode::Toggle => {
-                if let Some(i) = h.macros.iter().position(|m| m.name == name && m.toggle) {
-                    h.macros.remove(i).handle.cancel();
-                    return;
-                }
-                (true, false, true)
-            }
-        };
-        match macros::spawn(h.inj.clone(), Arc::new(mac), looping) {
-            Ok(handle) => h.macros.push(RunningMacro { name: name.to_string(), held, toggle, handle }),
-            Err(e) => log::error!("mouse: macro {name}: {e}"),
-        }
-    }
-
-    /// A macro button released: a "repeat while held" macro stops.
-    fn macro_up(&mut self, name: &str) {
-        let Some(h) = self.host.as_mut() else { return };
-        h.macros.retain(|m| {
-            let stop = m.held && m.name == name;
-            if stop {
-                m.handle.cancel();
-            }
-            !stop && !m.handle.is_finished()
-        });
-    }
-
     /// Button events of the last `wait`, carried out.
-    fn pump(&mut self, inj: &dyn InputInjector, profiles: &[SoftProfile], wait: Duration) {
-        let Some(si) = self.host.as_ref().map(|h| h.si) else { return };
+    fn pump(&mut self, profiles: &[SoftProfile], wait: Duration) {
         let mut wait = wait;
-        while let Some((fi, func, data)) = self.link.event(wait) {
+        while let Some(e) = self.link.event(wait) {
             wait = Duration::ZERO;
-            if fi != si || func != 0 {
-                continue;
+            if let Some(h) = self.host.as_mut() {
+                h.event(&e, &mut self.todo);
             }
-            let Some(h) = self.host.as_mut() else { return };
-            let Some(p) = profiles.get(h.active) else { return };
-            let active = h.active;
-            let effects = h.state.buttons(&p.settings, host::spy_mask(&data), h.active, profiles.len());
-            for e in effects {
-                match e {
-                    Effect::Dpi(d) => {
-                        if let Some(i) = self.dpi_index {
-                            let _ = self.call(i, 3, &[0, (d >> 8) as u8, d as u8]);
-                        }
+        }
+        while let Some(e) = self.todo.pop_front() {
+            match e {
+                Effect::Dpi(d) => {
+                    if let Some(i) = self.dpi_index {
+                        let _ = self.call(i, 3, &[0, (d >> 8) as u8, d as u8]);
                     }
-                    Effect::Profile(i) => {
-                        // chosen by hand: kept until the foreground application changes
-                        self.use_soft(inj, profiles, i);
-                        return;
-                    }
-                    Effect::MacroDown(name) => {
-                        let dto = profiles.get(active).and_then(|p| p.settings.macros.get(&name)).cloned();
-                        if let Some(dto) = dto {
-                            self.macro_down(&name, &dto);
-                        }
-                    }
-                    Effect::MacroUp(name) => self.macro_up(&name),
-                    e => run_effect(inj, &e),
                 }
+                // chosen by hand: kept until the foreground application changes
+                Effect::Profile(i) => self.use_soft(profiles, i),
+                _ => {}
             }
         }
     }
 
+    /// A request to the mouse. The buttons pressed before its answer are carried out at
+    /// once. Refused without waiting while the mouse sleeps.
     fn call(&mut self, feature_index: u8, function: u8, params: &[u8]) -> Result<[u8; 16], String> {
-        let r = self.link.call(feature_index, function, params);
+        self.notice();
+        let timeout = if self.silent { self.link.timeout } else { link::PATIENT_TIMEOUT };
+        let r = self.ask(feature_index, function, params, timeout);
+        self.silent = r.as_ref().is_err_and(|e| link::unanswered(e));
+        r
+    }
+
+    /// The same for what is asked every few seconds: a mouse that saves power is not waited
+    /// for (the profile of the application in the foreground would wait too).
+    fn poll(&mut self, feature_index: u8, function: u8, params: &[u8]) -> Result<[u8; 16], String> {
+        self.ask(feature_index, function, params, self.link.timeout)
+    }
+
+    fn ask(&mut self, feature_index: u8, function: u8, params: &[u8], timeout: Duration) -> Result<[u8; 16], String> {
+        if self.asleep {
+            return Err(ASLEEP.into());
+        }
+        let r = self.request(feature_index, function, params, timeout);
+        self.asleep = self.failures >= MAX_FAILURES;
+        r
+    }
+
+    /// The mouse is there: no request is unanswered any more.
+    fn answered(&mut self) {
+        self.failures = 0;
+        self.silent = false;
+        self.heard = self.link.heard();
+    }
+
+    /// Anything the mouse said since the last request, a late answer included, shows that
+    /// it is there.
+    fn notice(&mut self) {
+        if self.link.heard() != self.heard {
+            self.answered();
+        }
+    }
+
+    fn request(&mut self, feature_index: u8, function: u8, params: &[u8], timeout: Duration) -> Result<[u8; 16], String> {
+        let Self { link, host, todo, .. } = self;
+        let r = link.call_with(feature_index, function, params, timeout, &mut |e| {
+            if let Some(h) = host.as_mut() {
+                h.event(&e, todo);
+            }
+        });
         match &r {
-            Ok(_) => self.failures = 0,
-            Err(e) if e == "pas de réponse" => self.failures += 1,
+            Ok(_) => self.answered(),
+            Err(e) if link::unanswered(e) => {
+                self.notice();
+                self.failures = self.failures.saturating_add(1);
+                self.missed = self.missed.wrapping_add(1);
+            }
+            // refused by the mouse (it is there), or an error of the collection (see `Link::gone`)
             Err(_) => {}
         }
         r
@@ -1062,6 +1431,15 @@ impl Session {
         Some(u16::from_be_bytes([d[0], d[1]]))
     }
 
+    /// [`Session::current_profile`], without waiting for a mouse that saves power.
+    fn poll_profile(&mut self) -> Option<u16> {
+        if self.poll(self.oi, 2, &[]).ok()?[0] != 1 {
+            return Some(0);
+        }
+        let d = self.poll(self.oi, 4, &[]).ok()?;
+        Some(u16::from_be_bytes([d[0], d[1]]))
+    }
+
     fn battery(&mut self) -> Option<(u8, bool)> {
         let i = self.battery_index?;
         let b = Battery::parse(&self.call(i, 1, &[]).ok()?);
@@ -1071,11 +1449,7 @@ impl Session {
     fn read_status(&mut self, ghub_running: bool) -> MouseStatus {
         let profile = self.current_profile().unwrap_or(0);
         let settings = (profile != 0)
-            .then(|| {
-                self.link
-                    .read_sector(self.oi, profile, self.info.sector_size)
-                    .ok()
-            })
+            .then(|| self.read_sector(profile).ok())
             .flatten()
             .and_then(|b| Profile::parse(&b, true).ok())
             .map(|p| {
@@ -1097,8 +1471,10 @@ impl Session {
             self.onboard_cache.clone()
         } else {
             let p = self.read_profiles(profile, settings.as_ref());
-            self.onboard_cache.clone_from(&p);
-            p
+            if !p.is_empty() {
+                self.onboard_cache.clone_from(&p);
+            }
+            self.onboard_cache.clone()
         };
         MouseStatus {
             profiles,
@@ -1126,11 +1502,7 @@ impl Session {
         current: u16,
         current_settings: Option<&MouseSettings>,
     ) -> Vec<OnboardSlot> {
-        let Ok(dir) = self
-            .link
-            .read_sector(self.oi, 0, self.info.sector_size)
-            .and_then(|b| Directory::parse(&b))
-        else {
+        let Ok(dir) = self.read_sector(0).and_then(|b| Directory::parse(&b)) else {
             return Vec::new();
         };
         dir.entries
@@ -1141,8 +1513,7 @@ impl Session {
                 settings: if e.sector == current {
                     current_settings.cloned()
                 } else {
-                    self.link
-                        .read_sector(self.oi, e.sector, self.info.sector_size)
+                    self.read_sector(e.sector)
                         .ok()
                         .and_then(|b| Profile::parse(&b, true).ok())
                         .map(|p| settings::from_profile(&p))
@@ -1168,7 +1539,7 @@ impl Session {
             self.backup_once();
         }
         let mut dir =
-            Directory::parse(&self.link.read_sector(self.oi, 0, self.info.sector_size)?)?;
+            Directory::parse(&self.read_sector(0)?)?;
         let Some(i) = dir.entries.iter().position(|e| e.sector == sector) else {
             return Err(format!("profil {sector} inconnu"));
         };
@@ -1233,9 +1604,7 @@ impl Session {
             .ok_or("aucun profil actif dans la souris")?;
         let profile = target.unwrap_or(current);
         let mut p = Profile::parse(
-            &self
-                .link
-                .read_sector(self.oi, profile, self.info.sector_size)?,
+            &self.read_sector(profile)?,
             true,
         )?;
         settings::apply(&mut p, s, self.factory.as_ref())?;
@@ -1246,7 +1615,7 @@ impl Session {
         }
         // the gradient lives in G13 Studio (mouse.toml), the rest in the mouse
         self.soft = matches!(s.lighting, Lighting::Gradient { .. }).then(|| s.lighting.clone());
-        save_soft(self.soft.as_ref());
+        save_soft(self.dir.as_deref(), self.soft.as_ref());
         // what is shown now is what is saved: no more preview
         self.release_rgb();
         self.anim = self.soft.clone();
@@ -1270,13 +1639,13 @@ impl Session {
             .collect()
     }
 
-    fn backups_dir() -> Option<PathBuf> {
-        crate::profiles::store::default_dir().and_then(|p| p.parent().map(|p| p.join("backups")))
+    fn backups_dir(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join("backups"))
     }
 
     fn backup_exists(&self) -> bool {
         let prefix = format!("hidpp-{}-", self.slug());
-        Self::backups_dir()
+        self.backups_dir()
             .and_then(|d| std::fs::read_dir(d).ok())
             .is_some_and(|mut it| {
                 it.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with(&prefix)))
@@ -1288,7 +1657,7 @@ impl Session {
         if self.backup_exists() {
             return;
         }
-        let Some(root) = Self::backups_dir() else {
+        let Some(root) = self.backups_dir() else {
             return;
         };
         let dir = root.join(format!(
@@ -1296,13 +1665,12 @@ impl Session {
             self.slug(),
             chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")
         ));
-        let size = self.info.sector_size;
         let sectors: Vec<u16> = (0..u16::from(self.info.sector_count))
             .chain((0..u16::from(self.info.profile_count_oob)).map(f::rom_sector))
             .collect();
         let mut files = Vec::new();
         for s in sectors {
-            match self.link.read_sector(self.oi, s, size) {
+            match self.read_sector(s) {
                 Ok(d) => files.push((s, d)),
                 Err(e) => {
                     log::warn!("mouse backup: sector 0x{s:04X}: {e}; backup abandoned");
@@ -1324,8 +1692,11 @@ impl Session {
 struct HostRun {
     /// MouseButtonSpy feature index.
     si: u8,
-    /// G13 Studio profile in use.
+    /// G13 Studio profile in use, of `count`.
     active: usize,
+    count: usize,
+    /// Its content: what was pressed with it is let go with it, even once it was edited or deleted.
+    profile: SoftProfile,
     /// Foreground executable it was chosen for.
     exe: Option<String>,
     state: HostState,
@@ -1337,6 +1708,62 @@ struct HostRun {
     default: usize,
     /// "Tester partout".
     pinned: Option<usize>,
+}
+
+impl HostRun {
+    /// A notification of the mouse: a button event is carried out now, except what needs
+    /// requests to the mouse or another profile (`todo`).
+    fn event(&mut self, (feature_index, function, data): &Event, todo: &mut VecDeque<Effect>) {
+        if *feature_index != self.si || *function != 0 {
+            return;
+        }
+        let effects = self.state.buttons(&self.profile.settings, host::spy_mask(data), self.active, self.count);
+        for e in effects {
+            match e {
+                Effect::Dpi(_) | Effect::Profile(_) => todo.push_back(e),
+                Effect::MacroDown(name) => self.macro_down(&name),
+                Effect::MacroUp(name) => self.macro_up(&name),
+                e => run_effect(&*self.inj, &e),
+            }
+        }
+    }
+
+    /// A macro button pressed: start (or, in toggle mode, stop) its macro, like the G13 does.
+    fn macro_down(&mut self, name: &str) {
+        let Some(dto) = self.profile.settings.macros.get(name) else { return };
+        self.macros.retain(|m| !m.handle.is_finished());
+        let mac = match macro_from_dto(name, dto) {
+            Ok(m) => m,
+            Err(e) => return log::warn!("mouse: {e}"),
+        };
+        let (looping, held, toggle) = match mac.mode {
+            MacroMode::Once if self.macros.iter().any(|m| m.name == name) => return,
+            MacroMode::Once => (false, false, false),
+            MacroMode::RepeatWhileHeld => (true, true, false),
+            MacroMode::Toggle => {
+                if let Some(i) = self.macros.iter().position(|m| m.name == name && m.toggle) {
+                    self.macros.remove(i).handle.cancel();
+                    return;
+                }
+                (true, false, true)
+            }
+        };
+        match macros::spawn(self.inj.clone(), Arc::new(mac), looping) {
+            Ok(handle) => self.macros.push(RunningMacro { name: name.to_string(), held, toggle, handle }),
+            Err(e) => log::error!("mouse: macro {name}: {e}"),
+        }
+    }
+
+    /// A macro button released: a "repeat while held" macro stops.
+    fn macro_up(&mut self, name: &str) {
+        self.macros.retain(|m| {
+            let stop = m.held && m.name == name;
+            if stop {
+                m.handle.cancel();
+            }
+            !stop && !m.handle.is_finished()
+        });
+    }
 }
 
 struct RunningMacro {
@@ -1411,23 +1838,15 @@ struct HostFile {
 }
 
 impl HostFile {
-    fn path() -> Option<PathBuf> {
-        crate::profiles::store::default_dir()
-            .and_then(|p| p.parent().map(|p| p.join("mouse-profiles.json")))
+    fn load(dir: Option<&Path>) -> Self {
+        dir.map(|d| crate::files::load_json(&d.join("mouse-profiles.json"))).unwrap_or_default()
     }
 
-    fn load() -> Self {
-        Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default()
-    }
-
-    fn save(&self) {
-        let Some(path) = Self::path() else { return };
+    fn save(&self, dir: Option<&Path>) {
+        let Some(path) = dir.map(|d| d.join("mouse-profiles.json")) else { return };
         match serde_json::to_string_pretty(self) {
             Ok(text) => {
-                if let Err(e) = std::fs::write(&path, text) {
+                if let Err(e) = crate::files::write(&path, text) {
                     log::warn!("mouse: {}: {e}", path.display());
                 }
             }
@@ -1436,16 +1855,8 @@ impl HostFile {
     }
 }
 
-fn link_per_led(link: &Link) -> Option<(u8, Vec<u8>)> {
-    let i = link.feature(per_led::FEATURE)?;
-    let ids = per_led::led_ids(&link.call(i, per_led::FN_INFO, &[0, 0]).ok()?);
-    (!ids.is_empty()).then_some((i, ids))
-}
-
 /// `<config>/mouse.toml`: what G13 Studio itself draws on the mouse (software gradient).
-fn soft_path() -> Option<PathBuf> {
-    crate::profiles::store::default_dir().and_then(|p| p.parent().map(|p| p.join("mouse.toml")))
-}
+const SOFT_FILE: &str = "mouse.toml";
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct SoftFile {
@@ -1453,22 +1864,22 @@ struct SoftFile {
     lighting: Option<Lighting>,
 }
 
-fn load_soft() -> Option<Lighting> {
-    let text = std::fs::read_to_string(soft_path()?).ok()?;
+fn load_soft(dir: Option<&Path>) -> Option<Lighting> {
+    let text = std::fs::read_to_string(dir?.join(SOFT_FILE)).ok()?;
     toml::from_str::<SoftFile>(&text)
         .ok()?
         .lighting
         .filter(|l| matches!(l, Lighting::Gradient { .. }))
 }
 
-fn save_soft(l: Option<&Lighting>) {
-    let Some(path) = soft_path() else { return };
+fn save_soft(dir: Option<&Path>, l: Option<&Lighting>) {
+    let Some(path) = dir.map(|d| d.join(SOFT_FILE)) else { return };
     let file = SoftFile {
         lighting: l.cloned(),
     };
     match toml::to_string_pretty(&file) {
         Ok(text) => {
-            if let Err(e) = std::fs::write(&path, text) {
+            if let Err(e) = crate::files::write(&path, text) {
                 log::warn!("mouse: {}: {e}", path.display());
             }
         }
@@ -1477,27 +1888,56 @@ fn save_soft(l: Option<&Lighting>) {
 }
 
 /// Is G HUB running? Only its processes that talk to devices count (its
-/// updater service runs all the time and never touches them).
+/// updater service runs all the time and never touches them). Listing the processes
+/// takes milliseconds: the regular check has its own thread, so that no button waits.
 struct GhubWatch {
-    sys: sysinfo::System,
+    seen: Arc<AtomicBool>,
 }
 
 impl GhubWatch {
-    fn new() -> Self {
-        Self {
-            sys: sysinfo::System::new(),
+    fn spawn(shutdown: Arc<AtomicBool>) -> Self {
+        let seen = Arc::new(AtomicBool::new(ghub_running()));
+        let out = seen.clone();
+        let r = thread::Builder::new().name("ghub-watch".into()).spawn(move || {
+            let mut next = Instant::now() + GHUB_EVERY;
+            while !shutdown.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(250));
+                if Instant::now() >= next {
+                    out.store(ghub_running(), Ordering::Relaxed);
+                    next = Instant::now() + GHUB_EVERY;
+                }
+            }
+        });
+        if let Err(e) = r {
+            log::warn!("mouse: no G HUB check: {e}");
         }
+        Self { seen }
     }
 
-    fn running(&mut self) -> bool {
-        self.sys
-            .refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-        self.sys.processes().values().any(|p| {
-            let n = p.name().to_string_lossy().to_lowercase();
-            matches!(
-                n.as_str(),
-                "lghub.exe" | "lghub_agent.exe" | "lghub_system_tray.exe" | "lghub"
-            )
-        })
+    /// As of the last regular check.
+    fn seen(&self) -> bool {
+        self.seen.load(Ordering::Relaxed)
+    }
+
+    /// Checked now, before a change that G HUB would undo.
+    fn running(&self) -> bool {
+        let r = ghub_running();
+        self.seen.store(r, Ordering::Relaxed);
+        r
     }
 }
+
+fn ghub_running() -> bool {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut sys = System::new();
+    // names only
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    sys.processes().values().any(|p| {
+        let n = p.name().to_string_lossy().to_lowercase();
+        matches!(n.as_str(), "lghub.exe" | "lghub_agent.exe" | "lghub_system_tray.exe" | "lghub")
+    })
+}
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod tests;

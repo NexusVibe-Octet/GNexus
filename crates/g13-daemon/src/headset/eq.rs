@@ -130,10 +130,7 @@ impl EqProfiles {
 
     /// The profiles; the first time, one profile with the equalizer as it is now.
     pub fn load() -> Self {
-        let mut p: Self = Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default();
+        let mut p: Self = Self::path().map(|p| crate::files::load_json(&p)).unwrap_or_default();
         if p.profiles.is_empty() {
             let now = view(&load());
             p.profiles.push(EqProfile { name: String::new(), apps: Vec::new(), gains: now.gains });
@@ -148,7 +145,7 @@ impl EqProfiles {
     pub fn save(&self) -> Result<(), String> {
         let path = Self::path().ok_or("aucun dossier de configuration")?;
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+        crate::files::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Profile to use: the one tested everywhere, else the one bound to `exe`, else the default.

@@ -89,8 +89,8 @@ struct AppState {
     settings_path: Option<PathBuf>,
     /// Language the page is shown in (tray menu, file dialogs).
     ui_lang: Mutex<String>,
-    /// Macro recording in progress (RECORD button).
-    recorder: Mutex<Option<Box<dyn g13_daemon::platform::InputRecorder>>>,
+    /// Macro recording in progress (RECORD button) and the window that started it.
+    recorder: Mutex<Option<(String, Box<dyn g13_daemon::platform::InputRecorder>)>>,
     /// What the overlay shows once its page has loaded (it is created when called).
     overlay_pending: Mutex<Option<OverlayOpen>>,
 }
@@ -379,12 +379,12 @@ fn pin_mouse_soft(state: State<AppState>, index: Option<usize>) -> Result<(), St
 
 /// RECORD: start capturing the keyboard and mouse buttons for a macro.
 #[tauri::command]
-fn record_start(state: State<AppState>) -> Result<(), String> {
+fn record_start(window: tauri::WebviewWindow, state: State<AppState>) -> Result<(), String> {
     let mut r = state.recorder.lock().unwrap();
-    if let Some(old) = r.take() {
+    if let Some((_, old)) = r.take() {
         old.stop();
     }
-    *r = Some(g13_daemon::platform::start_recording().map_err(|e| e.detail())?);
+    *r = Some((window.label().to_string(), g13_daemon::platform::start_recording().map_err(|e| e.detail())?));
     Ok(())
 }
 
@@ -392,7 +392,7 @@ fn record_start(state: State<AppState>) -> Result<(), String> {
 /// STOP is left out.
 #[tauri::command]
 fn record_stop(state: State<AppState>, delays: bool) -> Result<Vec<String>, String> {
-    let Some(r) = state.recorder.lock().unwrap().take() else { return Ok(Vec::new()) };
+    let Some((_, r)) = state.recorder.lock().unwrap().take() else { return Ok(Vec::new()) };
     let events = r.stop();
     Ok(g13_daemon::recording::to_steps(&events, g13_daemon::recording::StepOptions { delays, drop_stop_click: true }))
 }
@@ -727,6 +727,11 @@ async fn import_config(app: AppHandle, state: State<'_, AppState>) -> Result<Opt
     safety_backup(&app, &state, "avant-import")?;
     backup::restore_profiles(state.dir()?, &b)?;
     backup::restore_files(state.dir()?, &b)?;
+    // the running threads would go on with the old files, and save them again
+    if let Some(rt) = state.runtime.lock().unwrap().as_ref() {
+        rt.mouse(MouseCommand::Reload);
+        rt.headset(HeadsetCommand::Reload);
+    }
     apply_settings(&app, &state, b.settings.clone(), Some(b.autostart))?;
     state.rescan();
     log::info!("configuration imported from {} ({} profiles)", path.display(), b.profiles.len());
@@ -1591,6 +1596,16 @@ fn main() {
             {
                 api.prevent_close();
                 hide_overlay(window.app_handle());
+            }
+            // closed while recording a macro: nobody is left to press STOP, and the
+            // capture would go on listening to the keyboard
+            if let WindowEvent::Destroyed = event {
+                let state = window.app_handle().state::<AppState>();
+                let recording = state.recorder.lock().unwrap().take_if(|(label, _)| label == window.label());
+                if let Some((_, r)) = recording {
+                    log::info!("recording dropped: its window was closed");
+                    r.stop();
+                }
             }
         })
         .build(tauri::generate_context!())

@@ -123,7 +123,8 @@ impl ForegroundWatcher for Win32ForegroundWatcher {
         if pid == 0 {
             return Ok(None);
         }
-        if pid != self.last_pid {
+        // asked again as long as it is unknown: a process that is just starting may refuse
+        if pid != self.last_pid || self.last_exe.is_none() {
             self.last_pid = pid;
             self.last_exe = process_image_path(pid);
         }

@@ -51,6 +51,7 @@ crates/
     src/mouse/link.rs         HID++ sur hidapi : requête / réponse, lecture et écriture de secteurs
     src/runtime.rs            Runtime : threads HID + moteur (+ ProfileManager), flux UiEvent,
                                 requêtes (RescanProfiles) — partagé par g13d et G13 Studio
+    src/files.rs              fichiers de configuration : écriture en une étape, copie `.illisible`
     src/keycode.rs            KeyCode (positions physiques) + tables scancode Win32 / evdev
     src/device/
       mod.rs                  DeviceEvent / DeviceCommand
@@ -481,12 +482,10 @@ l'étape 1. Constats :
   récepteur sondés avec un délai court), lit à la connexion les réglages du **profil interne actif**,
   surveille le profil courant (bouton de la souris) toutes les 2 s, la batterie toutes les 60 s et
   G HUB toutes les 5 s, et publie un `MouseStatus` (`UiEvent::Mouse`, relayé par le moteur via
-  `Request::Emit`). Trois requêtes sans réponse = souris partie (veille, hors de portée) : il la
-  recherche ensuite : toutes les 3 s, seulement à son emplacement (`Spot` : collection + indice,
-  `find_at`, un ping court ; recherche complète de tous les récepteurs un tour sur 5). Le récepteur
-  LIGHTSPEED ne signale pas le réveil (pas de notification 0x41 : la liaison reste établie pendant la
-  veille) et une souris pingée toutes les 150 ms ne reste jamais endormie (mesuré) : d'où 3 s. Juste
-  réveillée, elle peut répondre au ping puis manquer la requête suivante : `find_at` réessaie aussitôt.
+  `Request::Emit`). Trois requêtes sans réponse = souris en veille, éteinte ou hors de portée : voir
+  « Veille de la souris » plus bas. Récepteur ou câble débranché : la session se termine, et la souris est
+  recherchée toutes les 3 s, d'abord à son emplacement (`Spot` : collection + indice, `find_at`), sur tous
+  les récepteurs un tour sur 5.
 - **Réglages** (`mouse/settings.rs`, `MouseSettings`) : 1 à 5 paliers DPI (valeurs alignées sur le
   pas du capteur), palier au démarrage, palier « sniper », fréquence 125–1000 Hz, éclairage
   (dégradé d'usine = animation 3, fixe, respiration, cycle, éteint ; un effet inconnu reste tel
@@ -621,6 +620,47 @@ clic sur la page revient aussi comme « bouton pressé » : ces mises à jour n'
 nouveau (boutons d'usine), dupliquer, renommer, importer / exporter (`.g13mouse`), effacer les boutons
 (clic gauche, clic droit et molette gardés pour que la souris reste utilisable), supprimer (pas le
 profil 1). Les actions de profil G13 Studio ne sont actives qu'en temps réel.
+
+### Veille de la souris et latence des boutons (après la 1.3.1)
+
+Avant : trois requêtes sans réponse fermaient la collection HID ; au réveil il fallait retrouver la souris
+(ping toutes les 3 s) puis tout relire avant de rétablir le temps réel (2,2 s mesurées au démarrage). Pendant
+ce temps, un bouton remplacé par une touche était muet et ses appuis perdus.
+
+- **Économie d'énergie, à ne pas confondre avec la veille** (mesuré le 23/12/2026, écoute passive + 18 pings) :
+  sur batterie, après quelques secondes sans mouvement, la souris répond encore à tout, mais avec 0,5 à 1,5 s de
+  retard, puis normalement tant qu'on lui parle. Jamais vu sur alimentation. Avec 0,4 s d'attente, trois questions
+  (6 s) suffisaient pour la croire endormie : c'était la vraie cause de la latence.
+  - Une réponse en retard compte comme une réponse (`Session::notice`, d'après `Link::heard`).
+  - `Session::call` attend 2 s (`PATIENT_TIMEOUT`), puis 0,4 s seulement après un vrai silence (`silent`) ;
+    `Session::poll` (mode de la souris, toutes les 2 s) n'attend que 0,4 s, pour ne pas retarder le changement de
+    profil.
+  - À la recherche d'une souris, le ping n'attend que 0,12 s : posée et sur batterie, elle n'est trouvée qu'une
+    fois bougée (3 s au plus).
+- **La session reste ouverte pendant la veille** (`Session::asleep`, `MouseStatus::asleep`) : un événement de
+  bouton est donc encore reçu, et exécuté à son arrivée. Tout ce que les boutons tenaient est relâché à
+  l'endormissement.
+- **Un événement est exécuté pendant toute attente** : `Session::call` → `Link::call_with(…, on_event)`.
+  Avant, il attendait la fin des lectures en cours (batterie, profils, recherche de G HUB). `HostRun` garde sa
+  copie du profil actif et traite l'événement seul ; ce qui demande de parler à la souris (DPI, changement de
+  profil) passe par la file `todo`, vidée ensuite.
+- **Réveil** (`Session::wake`) : dès que la souris parle ou répond, le mode hôte est vérifié et la table des
+  boutons renvoyée (`resync`), avant l'éclairage et les détails d'affichage. Journal :
+  `mouse awake after N s (it spoke, or answered late)` = un événement ou une réponse en retard est arrivé ;
+  `(it answered)` = elle a répondu tout de suite à notre ping.
+- **`Nap`** : ping toutes les 3 s (plus souvent, la souris ne s'endort jamais : mesuré), ou tout de suite si le
+  curseur bouge (`platform::cursor_position`, Windows seulement), de moins en moins souvent si c'est une autre
+  souris qui le déplace. La recherche sur un autre câble ou récepteur se fait sur le fil « mouse-search ».
+- **Débranchement** : une erreur d'entrée / sortie répétée (`Link::gone`, `confirm_gone`) termine la session,
+  avec relâchement des touches. Même règle pour le récepteur du casque.
+- Une table de boutons refusée est renvoyée au tour suivant (`dirty`). La recherche de G HUB est sur son propre
+  fil (`GhubWatch`, « ghub-watch »).
+- **Tests** (`mouse/worker_tests.rs`) : souris simulée derrière le trait `HidIo`, vraie boucle de session :
+  appui pendant une attente, appui qui réveille, réponses en retard, temps réel perdu puis rétabli, débranchement
+  bouton tenu.
+- **Pas vérifié sur la vraie souris**, faute de l'avoir vue vraiment endormie : que le mode hôte et l'espionnage
+  des boutons survivent à la veille, et que l'appui qui réveille soit envoyé comme événement. S'il ne l'est pas,
+  le premier appui reste perdu.
 
 ### Étape 7 : macros et RECORD (0.12.0)
 
@@ -845,6 +885,15 @@ Lua de LGS : l'import accepte plusieurs variantes. Les structures de séquences 
 aux exemples publics [Logitech-G13-Profiles](https://github.com/MarkJerde/Logitech-G13-Profiles) et
 [logitech-g13-profiles](https://github.com/cheshire137/logitech-g13-profiles) ; les modes et délais de
 répétition sont décrits par [Logitech](https://support.logi.com/hc/en-us/articles/360023177534-Create-macros-for-gaming-mice-and-keyboards-with-Logitech-Gaming-Software).
+
+## Fichiers de configuration
+
+`g13_daemon::files` : `write` écrit dans `<fichier>.tmp` puis renomme (une coupure laisse l'ancienne version) ;
+`load_json` copie un fichier illisible en `<fichier>.illisible` avant de repartir des valeurs par défaut. Exception :
+`audio-eq.bin`, écrit sur place parce que l'effet audio le relit en continu. Après un import complet
+(`backup.rs`), `MouseCommand::Reload` et `HeadsetCommand::Reload` font relire leurs fichiers aux fils souris et
+casque, qui sinon réécriraient les anciens. Dans l'interface, une modification du G13 est toujours enregistrée dans
+le profil où elle a été faite (`flushSave` dans `app.js`, `flushEq` dans `headset.js`).
 
 ## Profils
 
