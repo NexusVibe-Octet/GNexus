@@ -1,6 +1,6 @@
 # G Nexus : rapport de chasse aux bugs (23 décembre 2026)
 
-Base : version 1.3.1. Les corrections sont dans la version de test 1.3.2-test.2.
+Base : version 1.3.1. Les corrections sont dans la version 1.3.2.
 
 ## En bref
 
@@ -76,6 +76,7 @@ bouton gardé enfoncé sans bouger la souris pouvait être relâché tout seul. 
 | Vérification | Résultat |
 |---|---|
 | Tests automatiques | 147 réussis, aucun échec (135 avant ; 12 ajoutés). 4 demandent le vrai matériel et n'ont pas été lancés. |
+| Compilation et tests sous Linux (GitHub, Ubuntu 22.04) | 156 réussis, aucun échec, 1 non lancé ; AppImage construite. |
 | Analyse du code (clippy) | Rien de nouveau : 2 remarques de style dans l'ancienne CLI, à laquelle je n'ai pas touché. |
 | Interface dans un navigateur, appareils simulés | Changement rapide de profil, égaliseur et souris en veille : corrects, aucune erreur. |
 
@@ -83,7 +84,7 @@ bouton gardé enfoncé sans bouger la souris pouvait être relâché tout seul. 
 
 - une vraie veille de la souris, que je n'ai jamais pu observer ;
 - le débranchement et l'égaliseur sur ton vrai casque ;
-- la compilation sous Linux, impossible sur ce PC ;
+- les corrections sur une vraie machine Linux avec les appareils ;
 - l'installation de l'égaliseur sur une autre sortie audio, qui demande les droits administrateur.
 
 ## Ce que j'ai vu sans le corriger
