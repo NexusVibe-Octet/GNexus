@@ -15,6 +15,7 @@ pub mod bindings;
 pub mod demo;
 pub mod macros;
 pub mod pad;
+pub mod stick_mouse;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,9 +33,9 @@ use backlight::{Backlight, LightConfig};
 use bindings::{MBank, Profile, SLOTS, StickDir, StickMode};
 use macros::MacroHandle;
 use pad::{Pad, PadButton};
+use stick_mouse::StickMouse;
 
-/// Engine loop period when idle (drives `tick()`: macro bookkeeping now,
-/// stick-to-mouse integration later).
+/// Engine loop period when idle (drives `tick()`).
 pub const TICK: Duration = Duration::from_millis(10);
 
 /// How long the macros get to let go of their keys on exit.
@@ -126,6 +127,8 @@ pub struct Engine {
     /// and shortly after (`click_until`).
     click_held: bool,
     click_until: Option<std::time::Instant>,
+    /// Mouse mode: the pointer waits until then, for the tilt of a click.
+    pointer_until: Option<std::time::Instant>,
     /// When each stick direction was last pressed (to undo the tilt that
     /// precedes a click).
     dir_since: [Option<std::time::Instant>; 4],
@@ -134,6 +137,11 @@ pub struct Engine {
     /// The last gamepad update failed: don't retry (and log) on every stick
     /// event, only after the next connect / profile change.
     pad_failed: bool,
+    /// Pointer moved by the stick (mouse mode).
+    mouse: StickMouse,
+    /// The profile took the stick while it was pushed: the pointer waits for it to
+    /// come back to the centre.
+    mouse_waits: bool,
 }
 
 /// After releasing the stick click, directions stay blocked this long.
@@ -142,6 +150,7 @@ pub const STICK_CLICK_GRACE: Duration = Duration::from_millis(150);
 impl Engine {
     pub fn new(injector: Arc<dyn InputInjector>, device: Sender<DeviceCommand>, profile: Profile) -> Self {
         let color = profile.bank(MBank::M1).color.unwrap_or(RgbColor::WHITE);
+        let mouse = StickMouse::new(injector.clone());
         Self {
             injector,
             device,
@@ -162,9 +171,12 @@ impl Engine {
             overlay_key: None,
             click_held: false,
             click_until: None,
+            pointer_until: None,
             dir_since: [None; 4],
             pad: Pad::default(),
             pad_failed: false,
+            mouse,
+            mouse_waits: false,
         }
     }
 
@@ -263,6 +275,7 @@ impl Engine {
                 self.connected = false;
                 self.release_all();
                 self.stick = None;
+                self.update_mouse();
                 self.unplug_pad();
                 self.notify(UiEvent::Connected(false));
             }
@@ -276,7 +289,7 @@ impl Engine {
                 self.stick = Some(pos);
                 self.pad.observe(pos, std::time::Instant::now());
                 // in keys mode, the directions tell when the stick is used
-                if self.profile.stick.mode == StickMode::Gamepad {
+                if self.profile.stick.mode != StickMode::Keys {
                     let (x, y) = pos.normalized();
                     if x.hypot(y) > self.profile.stick.deadzone.max(0.2) {
                         self.wake_backlight();
@@ -284,6 +297,7 @@ impl Engine {
                 }
                 self.update_stick_dirs();
                 self.push_pad();
+                self.update_mouse();
             }
         }
     }
@@ -325,6 +339,24 @@ impl Engine {
         }
     }
 
+    /// Deflection of the stick in mouse mode, `None` in the other modes.
+    fn mouse_deflection(&self) -> Option<(f32, f32)> {
+        let st = self.profile.stick;
+        let pos = self.stick.filter(|_| self.connected && st.mode == StickMode::Mouse)?;
+        Some(self.pad.deflection(pos, st.deadzone))
+    }
+
+    /// Mouse mode: give the pointer the speed the stick asks for.
+    fn update_mouse(&mut self) {
+        let now = std::time::Instant::now();
+        let at = self.mouse_deflection().unwrap_or_default();
+        if at == (0.0, 0.0) {
+            self.mouse_waits = false;
+        }
+        let still = self.mouse_waits || self.pointer_until.is_some_and(|t| now < t);
+        self.mouse.set(if still { (0.0, 0.0) } else { stick_mouse::velocity(at, self.profile.stick.speed) });
+    }
+
     /// Periodic housekeeping.
     pub fn tick(&mut self) {
         self.dance_tick(std::time::Instant::now());
@@ -340,9 +372,12 @@ impl Engine {
                 *slot = None;
             }
         }
-        if self.pad.settle(std::time::Instant::now()) {
+        // a pointer in motion: the stick may be held near the middle on purpose
+        let moving = self.pad.centered() && !self.mouse_waits && self.mouse_deflection().is_some_and(|d| d != (0.0, 0.0));
+        if self.pad.settle(std::time::Instant::now(), if moving { pad::SETTLE_MOVING } else { pad::SETTLE }) {
             self.push_pad();
         }
+        self.update_mouse();
     }
 
     /// Release everything, stop all macros and unplug the virtual gamepad
@@ -378,6 +413,7 @@ impl Engine {
     /// first; the M-bank is kept.
     pub fn set_profile(&mut self, profile: Profile) {
         self.release_all();
+        let was_mouse = self.profile.stick.mode == StickMode::Mouse;
         self.profile = profile;
         if let Some(c) = self.profile.bank(self.bank).color {
             self.color = c;
@@ -387,6 +423,9 @@ impl Engine {
         // A stick already pushed past the dead zone acts on the new profile.
         self.update_stick_dirs();
         self.sync_pad();
+        // …but it must not throw the pointer
+        self.mouse_waits |= !was_mouse;
+        self.update_mouse();
     }
 
     // ---- key handling ---------------------------------------------------------
@@ -401,6 +440,9 @@ impl Engine {
         if key == G13Key::StickClick {
             self.click_held = pressed;
             self.click_until = (!pressed).then(|| std::time::Instant::now() + STICK_CLICK_GRACE);
+            // mouse mode: hold the pointer still for the click, then let it drag
+            self.pointer_until = Some(std::time::Instant::now() + STICK_CLICK_GRACE);
+            self.update_mouse();
             if pressed {
                 // the stick tilts *before* the click registers: undo directions
                 // that started just before it
@@ -443,6 +485,10 @@ impl Engine {
             // BD (round button left of L1) cycles the LCD applets, like LGS;
             // the backlight has its own hardware button handled by the G13.
             G13Key::Light | G13Key::L1 | G13Key::L2 | G13Key::L3 | G13Key::L4 => {
+                // someone is reading the screen, which has the same light as the keys
+                if self.light.hold(std::time::Instant::now()) && self.display_on {
+                    self.push_color();
+                }
                 self.notify(UiEvent::LcdButton { key, pressed });
             }
             _ => {}
@@ -633,6 +679,7 @@ impl Engine {
             self.release_held(slot);
         }
         self.stick_dirs = [false; 4];
+        self.mouse.set((0.0, 0.0));
         for slot in &mut self.toggled {
             if let Some(h) = slot.take() {
                 h.cancel();

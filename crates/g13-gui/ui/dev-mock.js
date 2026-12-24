@@ -70,8 +70,8 @@
     get_settings: () => settings,
     set_lcd_applets: ({ ids }) => { settings.lcd_applets = ids; },
     set_backlight: ({ backlight }) => { settings.backlight = backlight; console.log("[mock] backlight", JSON.stringify(backlight)); },
-    lcd_applet_list: () => [["profile", "Profil"], ["profiles", "Profils"], ["media", "Média"], ["clock", "Horloge"], ["stopwatch", "Chrono"], ["timer", "Minuteur"], ["system", "Système"]]
-      .map(([id, title]) => ({ id, title, script: false, error: null }))
+    lcd_applet_list: () => [["profile", "Profil"], ["profiles", "Profils"], ["media", "Média"], ["clock", "Horloge"], ["stopwatch", "Chrono"], ["timer", "Minuteur"], ["system", "Système"], ["afterburner", "MSI Afterburner"]]
+      .map(([id, title]) => ({ id, title, script: false, on_request: id === "afterburner", error: null }))
       .concat([{ id: "lua:counter", title: "Counter", script: true, error: null },
         { id: "lua:broken", title: "broken", script: true, error: "broken.lua:3: attempt to call a nil value" }]),
     reload_lcd_applets: () => {},

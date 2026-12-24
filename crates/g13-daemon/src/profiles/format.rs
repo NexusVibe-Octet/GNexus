@@ -6,9 +6,10 @@
 //! default = true              # profile used when no rule matches (optional)
 //!
 //! [stick]                     # optional, these are the defaults
-//! mode = "keys"               # keys (STICK_* bindings) / gamepad (virtual Xbox 360 stick)
+//! mode = "keys"               # keys (STICK_* bindings) / gamepad (virtual Xbox 360 stick) / mouse
 //! deadzone = 35               # percent of full deflection
 //! target = "left"             # gamepad mode: left / right controller stick
+//! speed = 100                 # mouse mode: pointer speed in percent (10..300)
 //!
 //! [[rules]]                   # auto-switch when one of these apps has focus
 //! exe = "eldenring.exe"       # file name, case-insensitive (".exe" optional)
@@ -189,6 +190,9 @@ pub struct StickDto {
     pub deadzone: u8,
     #[serde(default, skip_serializing_if = "is_left")]
     pub target: PadStickDto,
+    /// Mouse mode: pointer speed, percent.
+    #[serde(default = "default_speed", skip_serializing_if = "is_default_speed")]
+    pub speed: u16,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +213,15 @@ pub enum StickModeDto {
     #[default]
     Keys,
     Gamepad,
+    Mouse,
+}
+
+fn default_speed() -> u16 {
+    100
+}
+
+fn is_default_speed(s: &u16) -> bool {
+    *s == default_speed()
 }
 
 fn default_deadzone() -> u8 {
@@ -256,16 +269,21 @@ pub fn from_dto(dto: FileDto) -> Result<ProfileDoc, ProfileError> {
         if s.deadzone > 95 {
             return Err(ProfileError(format!("stick: deadzone {}% out of range (0..95)", s.deadzone)));
         }
+        if !(10..=300).contains(&s.speed) {
+            return Err(ProfileError(format!("stick: speed {}% out of range (10..300)", s.speed)));
+        }
         profile.stick = StickConfig {
             mode: match s.mode {
                 StickModeDto::Keys => StickMode::Keys,
                 StickModeDto::Gamepad => StickMode::Gamepad,
+                StickModeDto::Mouse => StickMode::Mouse,
             },
             deadzone: f32::from(s.deadzone) / 100.0,
             target: match s.target {
                 PadStickDto::Left => PadStick::Left,
                 PadStickDto::Right => PadStick::Right,
             },
+            speed: f32::from(s.speed) / 100.0,
         };
     }
     for bank in MBank::ALL {
@@ -425,12 +443,14 @@ pub fn to_dto(doc: &ProfileDoc) -> Result<FileDto, ProfileError> {
             mode: match stick.mode {
                 StickMode::Keys => StickModeDto::Keys,
                 StickMode::Gamepad => StickModeDto::Gamepad,
+                StickMode::Mouse => StickModeDto::Mouse,
             },
             deadzone: (stick.deadzone * 100.0).round() as u8,
             target: match stick.target {
                 PadStick::Left => PadStickDto::Left,
                 PadStick::Right => PadStickDto::Right,
             },
+            speed: (stick.speed * 100.0).round() as u16,
         }),
         ..FileDto::default()
     };

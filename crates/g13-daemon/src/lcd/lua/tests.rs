@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::*;
@@ -18,6 +19,7 @@ fn ctx<'a>() -> LcdContext<'a> {
         media: None,
         sys: SysStats { cpu: 42.0, mem_used: 8 << 30, mem_total: 32 << 30 },
         mouse_battery: Some((80, false)),
+        readings: Arc::new(Ok(None)),
         frame: 3,
         lang: Lang::En,
         mono: Instant::now(),

@@ -135,6 +135,8 @@ pub enum PadStick {
 
 /// The stick must stay this still near the middle to become the new rest position.
 pub const SETTLE: Duration = Duration::from_millis(1500);
+/// The same in mouse mode while the pointer moves: it may be held there on purpose.
+pub const SETTLE_MOVING: Duration = Duration::from_secs(5);
 /// "Near the middle" for re-centring, in raw units around 128.
 const SETTLE_WINDOW: u8 = 0x16;
 /// Assumed travel on each side of the centre until a larger one is seen.
@@ -147,6 +149,8 @@ struct Calibration {
     max: (u8, u8),
     /// Position last reported and since when (for re-centring).
     last: Option<(StickPosition, Instant)>,
+    /// `center` was learnt from the stick.
+    centered: bool,
 }
 
 impl Default for Calibration {
@@ -156,6 +160,7 @@ impl Default for Calibration {
             min: (128 - INITIAL_SPAN, 128 - INITIAL_SPAN),
             max: (128 + INITIAL_SPAN, 128 + INITIAL_SPAN),
             last: None,
+            centered: false,
         }
     }
 }
@@ -168,15 +173,16 @@ impl Calibration {
     }
 
     /// Re-centre on a still, near-middle position. `true` if the centre moved.
-    fn settle(&mut self, now: Instant) -> bool {
+    fn settle(&mut self, now: Instant, after: Duration) -> bool {
         let Some((pos, since)) = self.last else { return false };
         let near = |v: u8| v.abs_diff(128) <= SETTLE_WINDOW;
-        if !near(pos.raw_x) || !near(pos.raw_y) || now.duration_since(since) < SETTLE {
+        if !near(pos.raw_x) || !near(pos.raw_y) || now.duration_since(since) < after {
             return false;
         }
         let c = (f32::from(pos.raw_x), f32::from(pos.raw_y));
         let moved = c != self.center;
         self.center = c;
+        self.centered = true;
         moved
     }
 
@@ -236,9 +242,19 @@ impl Pad {
         self.calib.observe(pos, now);
     }
 
-    /// See [`Calibration::settle`].
-    pub fn settle(&mut self, now: Instant) -> bool {
-        self.calib.settle(now)
+    /// See [`Calibration::settle`]; `after`: how long the stick must have been still.
+    pub fn settle(&mut self, now: Instant, after: Duration) -> bool {
+        self.calib.settle(now, after)
+    }
+
+    /// Has the rest position of the stick been learnt yet?
+    pub fn centered(&self) -> bool {
+        self.calib.centered
+    }
+
+    /// Calibrated deflection out of the dead zone, -1.0..=1.0 on each axis, +y = up.
+    pub fn deflection(&self, pos: StickPosition, dz: f32) -> (f32, f32) {
+        apply_deadzone(self.calib.normalize(pos), dz.clamp(0.0, 0.95))
     }
 
     /// The controller state: held buttons, plus the stick when `stick` is
@@ -256,7 +272,7 @@ impl Pad {
             }
         }
         if let Some((pos, dz, target)) = stick {
-            let (x, y) = apply_deadzone(self.calib.normalize(pos), dz.clamp(0.0, 0.95));
+            let (x, y) = self.deflection(pos, dz);
             let (x, y) = (to_axis(x), to_axis(y));
             match target {
                 PadStick::Left => (st.left_x, st.left_y) = (x, y),
@@ -330,11 +346,12 @@ mod tests {
         p.observe(rest, t);
         // before settling, a small dead zone sees the offset as a push up
         assert!(p.state(Some((rest, 0.1, PadStick::Left))).left_y > 0);
-        assert!(!p.settle(t + Duration::from_millis(500)));
-        assert!(p.settle(t + SETTLE));
+        assert!(!p.settle(t + Duration::from_millis(500), SETTLE));
+        assert!(p.settle(t + SETTLE, SETTLE));
+        assert!(p.centered());
         assert_eq!(p.state(Some((rest, 0.1, PadStick::Left))), GamepadState::default());
         // held far from the middle: never becomes the centre
         p.observe(pos(0xE0, 128), t);
-        assert!(!p.settle(t + SETTLE * 4));
+        assert!(!p.settle(t + SETTLE * 4, SETTLE));
     }
 }

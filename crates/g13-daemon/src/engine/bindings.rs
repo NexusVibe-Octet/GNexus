@@ -204,21 +204,25 @@ pub enum StickMode {
     Keys,
     /// Analog stick of a virtual Xbox 360 controller (see `engine::pad`).
     Gamepad,
+    /// Moves the mouse pointer (see `engine::stick_mouse`).
+    Mouse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StickConfig {
     pub mode: StickMode,
     /// Dead zone, 0.0..1.0 of the full deflection (per axis in keys mode,
-    /// radial in gamepad mode).
+    /// radial in gamepad and mouse mode).
     pub deadzone: f32,
     /// Gamepad mode: which controller stick it drives.
     pub target: PadStick,
+    /// Mouse mode: pointer speed, 1.0 = 100 %.
+    pub speed: f32,
 }
 
 impl Default for StickConfig {
     fn default() -> Self {
-        Self { mode: StickMode::Keys, deadzone: 0.35, target: PadStick::Left }
+        Self { mode: StickMode::Keys, deadzone: 0.35, target: PadStick::Left, speed: 1.0 }
     }
 }
 

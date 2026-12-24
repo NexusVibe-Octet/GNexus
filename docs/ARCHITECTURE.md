@@ -48,7 +48,8 @@ crates/
     src/bin/hidpp_probe.rs    `hidpp-probe` : exploration HID++ en lecture seule + copie de la
                                 mémoire interne des souris
     src/bin/hidpp_lab.rs      `hidpp-lab` : essais d'écriture encadrés (profil d'essai, restore)
-    src/bin/g13_lab.rs        `g13-lab` : essais du rétroéclairage sur un vrai G13 (light, timing, effect)
+    src/bin/g13_lab.rs        `g13-lab` : essais du rétroéclairage sur un vrai G13 (reports, light, timing, effect) et
+                                régularité du mode souris (pointer)
     src/usb.rs                recherche des appareils Logitech, partagée par les trois fils
                                 (voir « Recherche des appareils »)
     src/mouse/link.rs         HID++ sur hidapi : requête / réponse, lecture et écriture de secteurs
@@ -65,6 +66,8 @@ crates/
       action.rs               Action (dont Cycle), Macro, MacroStep, MacroMode
       backlight.rs            effets du rétroéclairage, extinction après inactivité
       bindings.rs             MBank, BankBindings (25 touches), Profile
+      pad.rs                  manette virtuelle, calibration du stick
+      stick_mouse.rs          mode souris du stick : vitesse et fil qui déplace le pointeur
       macros.rs               lecteur de macros (thread par macro, annulation immédiate)
       demo.rs                 profil de démo (source de demo.toml, secours en mémoire)
       tests.rs                tests du moteur (injecteur enregistreur)
@@ -79,12 +82,13 @@ crates/
     src/lcd/
       mod.rs                  LcdManager (sélection L1–L4, bandeau, thread média, rendu ≤ 4 Hz)
       applets.rs              Profil · Profils · Média · Horloge · Chrono · Minuteur · Système
+      afterburner.rs          mesures de MSI Afterburner (+ afterburner/tests.rs)
       i18n.rs                 textes du LCD (fr, en, de, it, es), langue de l'interface
       lua.rs                  applets des utilisateurs : scripts Luau en bac à sable (+ lua/tests.rs)
     src/platform/
       mod.rs                  traits + fabriques default_*()
       mock.rs                 RecordingInjector (--dry-run, tests), watchers nuls
-      windows/                injector.rs (SendInput) · foreground.rs · media.rs
+      windows/                injector.rs (SendInput) · foreground.rs · media.rs · afterburner.rs (mémoire partagée)
       linux/                  injector.rs + gamepad.rs (uinput) · recorder.rs (evdev) · foreground.rs (KWin) · media.rs (MPRIS) · audio.rs (PipeWire) · access.rs (règles udev)
   g13-gui/                    G13 Studio (Tauri 2), binaire `g13-studio`
     src/main.rs               fenêtre, icône de notification, autostart, instance unique,
@@ -179,7 +183,7 @@ l'application refuse elle-même une deuxième instance (plugin single-instance).
   (`key`, `bank`, `profile`, `connected`, `record`, `display`) : la touche pressée s'allume à l'écran,
   la banque affichée suit M1/M2/M3, l'état « G13 connecté / non détecté » est à jour.
 - **Écran** (d'après les maquettes, corrigées pour le vrai G13) :
-  - à gauche MODE STICK (clavier / manette) et MENUS M1/M2/M3 — les « layers 0–7 »
+  - à gauche MODE STICK (clavier / manette / souris) et MENUS M1/M2/M3 — les « layers 0–7 »
     des maquettes n'existent pas sur le G13 ; à droite PROFILS numérotés (numéro stable `number`
     dans le fichier, nom au survol et dans l'en-tête, « + » pour en créer) ;
   - dessin vectoriel fidèle (`device.js`) : cuvette en sablier (rangées 1–2 presque droites,
@@ -322,20 +326,48 @@ est éteint.
 | **Chrono** (`stopwatch`) | temps écoulé en grand (`MM:SS.d`, `H:MM:SS` au-delà d'une heure), dernier tour dans la barre du haut ; continue quand une autre applet est affichée | START / PAUSE · TOUR (en marche) · RAZ (en pause) |
 | **Minuteur** (`timer`) | temps restant en grand (arrondi au-dessus) ; 5 min au départ, 1 à 99 min | −1 MIN · +1 MIN · START / PAUSE · RAZ |
 | **Système** | CPU et RAM en barres (`sysinfo`) | — |
+| **MSI Afterburner** (`afterburner`, Windows, à activer) | températures, charges et FPS mesurés par Afterburner, une ligne par élément (voir plus bas) | HAUT · BAS au-delà de cinq lignes |
 
 Ids des autres applets : `profile`, `profiles`, `media`, `clock`, `system` (`Applet::id`,
-`lcd::applet_ids`).
+`lcd::built_in`).
 
 - **Minuteur à zéro** : `Applet::alarm` est appelé à chaque tick pour toutes les applets ; le
   minuteur répond `true` une fois, le gestionnaire l'affiche (même masqué du cycle), l'écran
   clignote (2 Hz) et « TERMINÉ » s'affiche jusqu'à une touche L, qui le remet à sa durée réglée.
   Le temps vient de `LcdContext::mono` (`Instant`), donc testable.
 - **Choix et ordre** : *Paramètres › Clavier G13 › Écran LCD* (interrupteur + ▲▼ par applet, au
-  moins une) → commande `set_lcd_applets` → `Settings::lcd_applets` (`studio.json`, vide = toutes,
-  dans l'ordre par défaut) → `Runtime::set_lcd_applets` → `LcdApplets` partagé, pris au tick
-  suivant (`resolve_order` : ids inconnus ou répétés ignorés, aucun = toutes). BD passe à l'applet
+  moins une) → commande `set_lcd_applets` → `Settings::lcd_applets` (`studio.json`, vide = toutes
+  sauf celles à activer, dans l'ordre par défaut) → `Runtime::set_lcd_applets` → `LcdApplets` partagé, pris au tick
+  suivant (`resolve_order` : ids inconnus ou répétés ignorés, aucun = le choix par défaut). BD passe à l'applet
   suivante de cet ordre ; depuis une applet hors du cycle (liste des profils ouverte par L3,
   minuteur qui sonne), à la première.
+
+### MSI Afterburner (Windows)
+
+`lcd/afterburner.rs` (affichage, sans OS) et `platform/windows/afterburner.rs` (lecture) ; demande
+[n° 9](https://github.com/NexusVibe-Octet/GNexus/issues/9). Avec LGS, Afterburner dessinait lui-même son
+applet par le SDK LCD de Logitech ; ici G Nexus lit ses mesures.
+
+- **Lecture** : mémoire partagée `MAHMSharedMemory` (en-tête : signature, version, taille de l'en-tête,
+  nombre et taille des entrées ; par entrée : cinq textes de 260 octets dans la page de code du système,
+  valeur, limites, options, puis carte et numéro de source depuis la version 2). Ouverte en lecture seule
+  le temps d'une copie, toutes les 500 ms et seulement quand l'applet est affichée (`wants_readings`) ;
+  0,13 ms pour 112 mesures. Tailles et nombre bornés par ce qui est réellement partagé. `FLT_MAX` = pas de valeur.
+- **Droits** : Afterburner tourne en administrateur, mais la liste de droits par défaut d'un processus
+  élevé donne la lecture aux programmes de la même session (vérifié sur le jeton, pas avec le vrai
+  Afterburner). Une lecture refusée affiche « Mesures illisibles » et l'erreur va dans le journal.
+- **Choix des mesures** : celles dont « Afficher sur l'écran LCD du clavier Logitech » est coché dans
+  Afterburner (option `2` de l'entrée), dans son ordre ; si aucune ne l'est : température et charge du GPU
+  et du CPU, FPS, FPS mini, FPS moyen, quand elles sont mesurées.
+- **Lignes** (`rows`) : ce qui concerne le même élément (GPU, VRAM, CPU, FPS) partage une ligne tant que
+  ça tient ; numéro de carte seulement s'il y en a plusieurs, numéro de cœur pour « CPU3 ». Les autres
+  mesures gardent leur nom, traduit par Afterburner, ou anglais si la police n'a pas ses lettres.
+  Cinq lignes au plus sans en-tête ; au-delà, pages de quatre avec HAUT / BAS.
+- **À activer** : `Applet::on_request` laisse l'applet hors du cycle tant qu'elle n'est pas cochée dans
+  *Paramètres › Clavier G13 › Écran LCD* (inutile sans Afterburner). Absente sous Linux
+  (`platform::AFTERBURNER`).
+- **Essai sans Afterburner** : `g13-lab afterburner fake 60` partage de fausses mesures sous le même nom
+  (refusé si le vrai tourne), `g13-lab afterburner` affiche ce qui est lu.
 
 ### Applets Lua (des utilisateurs)
 
@@ -442,6 +474,32 @@ Back Start, LS RS = clics des sticks, Up Down Left Right = croix), dans n'import
   ralentir le thread moteur à chaque mouvement du stick.
 - Vérifié sur la machine de dev : `cargo test -p g13-daemon vigem -- --ignored` fait apparaître
   « Contrôleur XBOX 360 pour Windows » dans le Gestionnaire de périphériques, puis le retire.
+
+## Mode souris (le stick déplace le pointeur)
+
+`[stick] mode = "mouse"`, `speed = 100` (en %, 10 à 300), zone morte de 15 % par défaut, pour tout le
+profil (demande n° 4). Les quatre directions ne sont plus des touches ; G25 reste une touche, par exemple
+un clic gauche.
+
+- **Vitesse** (`stick_mouse::velocity`) : 1000 px/s stick poussé à fond pour 100 %, au carré de la
+  déflexion (à mi-course, un quart de la vitesse : les petits gestes restent précis). Zone morte radiale et
+  calibration automatique communes au mode manette (`Pad::deflection`). Windows et Linux appliquent encore
+  leur propre réglage de vitesse du pointeur.
+- **Fil « g13-stick-mouse »** : le moteur ne donne que la vitesse (`StickMouse::set`) ; ce fil déplace le
+  pointeur toutes les 5 ms tant qu'elle n'est pas nulle. La boucle du moteur attend jusqu'à 16 ms sous
+  Windows : le pointeur aurait avancé par à-coups. Le fil n'est créé qu'au premier mouvement, garde les
+  fractions de pixel, et ne rattrape jamais plus de 40 ms (pas de saut après un blocage du PC).
+- **Arrêt** : débranchement, changement de profil et fermeture arrêtent le pointeur. Si le profil est activé
+  stick poussé (il tenait une touche dans le profil d'avant), le pointeur attend le retour au centre.
+- **Clic du stick** : le pointeur ne bouge pas pendant 150 ms après l'appui et après le relâchement
+  (cliquer incline le stick), puis on peut glisser en gardant le clic.
+- **Recentrage** : pendant que le pointeur avance, la position de repos n'est réapprise qu'après 5 s
+  d'immobilité (`SETTLE_MOVING`) au lieu de 1,5 s : on peut tenir le stick peu incliné exprès.
+- Mesuré (`g13-lab pointer`) : un déplacement toutes les 5,1 ms (5,9 ms au pire), 4996 px en 5 s pour
+  1000 px/s demandés.
+
+Un profil en mode souris est refusé par les versions jusqu'à la 1.4.0. L'export LGS signale que le mode
+manette ou souris du stick n'est pas exporté.
 
 ## Souris G502 X PLUS (HID++ 2.0) — étape 1 : exploration
 
@@ -1012,6 +1070,14 @@ menus (`RuntimeOptions.backlight`, `Request::SetBacklight`) :
   **respiration** : la couleur du menu s'estompe et revient (4 s ; jamais noire, sinon les LEDs M s'éteignent) ;
 - **extinction** après n minutes sans appui (0 = jamais). Une touche (M1 à M3 comprises), une direction
   du stick ou une modification du profil actif rallume ; la touche fait aussi son action ;
+- **pause** (`Backlight::hold`) : les boutons de l'écran (bouton rond, L1 à L4) arrêtent l'effet, lumière
+  allumée, jusqu'à 8 s après le dernier appui, pour pouvoir lire l'écran : la respiration reste à son plus
+  clair, le cycle sur sa teinte ; l'effet reprend de là, sans saut ;
+- **une seule lumière** : le G13 n'a qu'une couleur pour les touches et l'écran, un effet ne peut pas viser
+  l'un sans l'autre. Son descripteur (`g13-lab reports`) n'annonce qu'une feature de couleur, `0x07` (R, V, B
+  et un octet que tous les pilotes connus laissent à 0), à côté des LEDs M `0x05` et de deux features sans
+  usage connu (`0x04`, `0x06`), jamais écrites. Le pilote du noyau Linux (`hid-lg-g15`) règle l'écran à part
+  sur le G15, pas sur le G13 ;
 - `Engine::tick` calcule une couleur toutes les 30 ms et ne l'envoie que si elle a changé. À l'arrêt, la
   couleur du menu est remise.
 
@@ -1047,8 +1113,8 @@ Constats matériels :
 
 1. ~~**Profils**~~ : fait (voir « Profils »).
 2. **Stick** : mode touches (`STICK_UP/DOWN/LEFT/RIGHT`) et mode manette Xbox 360 (ViGEmBus,
-   calibration automatique) faits. Reste : manette uinput sous Linux ; éventuellement courbe de
-   réponse / sensibilité et stick → souris.
+   calibration automatique), manette uinput sous Linux et mode souris faits. Pistes : courbe de réponse
+   réglable, mode du stick différent selon le menu M1 / M2 / M3.
 3. **MR** : enregistrement à la volée via hook `WH_KEYBOARD_LL` (filtrer `dwExtraInfo == "G13D"`)
    / lecture evdev sous Linux.
 4. ~~**LCD**~~ : fait (voir « Écran LCD »). Pistes : applets configurables, contrôle média par

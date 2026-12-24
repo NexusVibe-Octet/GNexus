@@ -3,7 +3,9 @@
 //!
 //! The settings are the same for every profile and menu, so neither changing the
 //! profile nor the menu interrupts an effect; breathing uses the colour of the
-//! menu in use. The engine thread only works the colours out: they are written by
+//! menu in use. The keys and the screen have the same light (the G13 has a single
+//! colour), so an effect waits, lit, while the buttons of the screen are used.
+//! The engine thread only works the colours out: they are written by
 //! a thread of their own (`device::hid`), a key never waits for them.
 
 use std::time::{Duration, Instant};
@@ -13,6 +15,9 @@ use serde::{Deserialize, Serialize};
 
 /// Time between two colours of an effect. Writing one takes 1.7 ms (measured).
 pub const FRAME: Duration = Duration::from_millis(30);
+/// An effect waits this long after the last press of a button of the LCD (round button,
+/// L1–L4): time to read the screen and to choose.
+pub const HOLD: Duration = Duration::from_secs(8);
 /// Breathing never goes fully dark: at (0,0,0) the G13 also turns its M LEDs off.
 const BREATH_FLOOR: f32 = 0.02;
 
@@ -75,19 +80,49 @@ pub struct Backlight {
     asleep: bool,
     /// `false`: turned off with the G13's own light button.
     lit: bool,
+    /// The effect waits (the screen is in use): since when, until when.
+    held: Option<(Instant, Instant)>,
     sent: Option<RgbColor>,
     next: Instant,
 }
 
 impl Backlight {
     pub fn new(now: Instant) -> Self {
-        Self { cfg: LightConfig::default(), start: now, last_key: now, asleep: false, lit: true, sent: None, next: now }
+        Self {
+            cfg: LightConfig::default(),
+            start: now,
+            last_key: now,
+            asleep: false,
+            lit: true,
+            held: None,
+            sent: None,
+            next: now,
+        }
     }
 
     pub fn configure(&mut self, cfg: LightConfig, now: Instant) {
         self.cfg = cfg.checked();
         self.start = now;
+        self.held = None;
         self.wake(now);
+    }
+
+    /// A button of the LCD was used: keep the light on for [`HOLD`], breathing at its
+    /// brightest and the colour cycle where it is. `true` if the colour changes now.
+    pub fn hold(&mut self, now: Instant) -> bool {
+        if self.cfg.effect == Effect::Fixed {
+            return false;
+        }
+        let since = self.held.map_or(now, |(since, _)| since);
+        let first = self.held.replace((since, now + HOLD)).is_none();
+        first && self.lit && self.cfg.effect == Effect::Breathing
+    }
+
+    /// The effect goes on after [`Self::hold`], without a jump.
+    fn resume(&mut self, since: Instant, now: Instant) {
+        self.held = None;
+        // breathing starts at its brightest, the colour cycle where it stopped
+        self.start = if self.cfg.effect == Effect::Breathing { now } else { self.start + now.duration_since(since) };
     }
 
     /// The G13's light button was used. While it is off, no colour is sent.
@@ -124,6 +159,12 @@ impl Backlight {
             self.asleep = true;
             return Some(self.show(base, now));
         }
+        if let Some((since, until)) = self.held {
+            if now < until {
+                return None;
+            }
+            self.resume(since, now);
+        }
         if self.cfg.effect == Effect::Fixed || !self.lit || now < self.next {
             return None;
         }
@@ -132,6 +173,11 @@ impl Backlight {
     }
 
     fn color(&self, base: RgbColor, now: Instant) -> RgbColor {
+        let now = match self.held {
+            Some(_) if self.cfg.effect == Effect::Breathing => self.start,
+            Some((since, _)) => since,
+            None => now,
+        };
         let phase = |ms: u32| {
             let t = now.duration_since(self.start).as_millis() % u128::from(ms.max(1));
             t as f32 / ms.max(1) as f32
@@ -257,6 +303,60 @@ mod tests {
         assert_eq!(l.tick(BASE, t0 + ms(500)), None);
         l.set_lit(true);
         assert!(l.tick(BASE, t0 + ms(510)).is_some());
+    }
+
+    #[test]
+    fn breathing_waits_lit_while_the_screen_is_used() {
+        let (mut l, t0) = light(LightConfig { effect: Effect::Breathing, breathing_ms: 4_000, ..Default::default() });
+        let dark = t0 + ms(2_000);
+        assert!(l.show(BASE, dark).r < 10);
+        assert!(l.hold(dark), "the colour is to be sent at once");
+        assert_eq!(l.show(BASE, dark), BASE);
+        assert_eq!(l.tick(BASE, dark + ms(4_000)), None);
+        // another button meanwhile: counted from there, nothing to send again
+        assert!(!l.hold(dark + ms(5_000)));
+        assert_eq!(l.tick(BASE, dark + HOLD + ms(4_999)), None);
+        // the profile chosen on the screen has another colour: it shows in full
+        assert_eq!(l.show(RgbColor::BLUE, dark + HOLD), RgbColor::BLUE);
+        // then a new breath, from the brightest
+        let end = dark + HOLD + ms(5_000);
+        assert_eq!(l.tick(RgbColor::BLUE, end), None, "same colour as before");
+        let next = l.tick(RgbColor::BLUE, end + ms(500)).expect("breathing again");
+        assert!(next.b > 150 && next.b < 255, "{next:?}");
+        assert!(l.hold(end + ms(2_000)), "and again later");
+    }
+
+    #[test]
+    fn the_colour_cycle_waits_where_it_is() {
+        let (mut l, t0) = light(LightConfig { effect: Effect::Cycle, cycle_ms: 6_000, ..Default::default() });
+        let green = l.show(BASE, t0 + ms(2_000));
+        assert_eq!(green, RgbColor::GREEN);
+        assert!(!l.hold(t0 + ms(2_000)), "already showing");
+        assert_eq!(l.show(BASE, t0 + ms(5_000)), green);
+        let end = t0 + ms(2_000) + HOLD;
+        assert_eq!(l.tick(BASE, end - ms(1)), None);
+        assert_eq!(l.tick(BASE, end), None, "goes on from the same colour");
+        assert_eq!(l.tick(BASE, end + ms(1_000)), Some(RgbColor::CYAN));
+    }
+
+    #[test]
+    fn waiting_changes_nothing_else() {
+        // no effect: nothing to wait for
+        let (mut l, t0) = light(LightConfig { idle_minutes: 1, ..Default::default() });
+        l.show(BASE, t0);
+        assert!(!l.hold(t0));
+        assert_eq!(l.tick(BASE, t0 + Duration::from_secs(60)), Some(RgbColor::BLACK));
+        // turned off with the G13's own button: it stays off
+        let (mut l, t0) = light(LightConfig { effect: Effect::Breathing, ..Default::default() });
+        l.set_lit(false);
+        assert!(!l.hold(t0 + ms(2_000)));
+        assert_eq!(l.tick(BASE, t0 + ms(2_000) + HOLD), None);
+        // another effect chosen meanwhile starts at once
+        l.set_lit(true);
+        l.hold(t0);
+        l.configure(LightConfig { effect: Effect::Cycle, ..Default::default() }, t0);
+        l.show(BASE, t0);
+        assert!(l.tick(BASE, t0 + ms(500)).is_some());
     }
 
     #[test]

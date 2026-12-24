@@ -298,22 +298,26 @@ function render() {
 }
 
 function stickCfg() {
-  return { mode: S.dto.stick?.mode || "keys", deadzone: S.dto.stick?.deadzone ?? 35, target: S.dto.stick?.target || "left" };
+  return { mode: S.dto.stick?.mode || "keys", deadzone: S.dto.stick?.deadzone ?? 35, target: S.dto.stick?.target || "left", speed: S.dto.stick?.speed ?? 100 };
 }
 
 function renderStick() {
-  const { mode, deadzone, target } = stickCfg();
+  const { mode, deadzone, target, speed } = stickCfg();
   Device.setStickMode(mode, target);
-  $("#device").classList.toggle("gamepad", mode !== "keys");
+  $("#device").classList.toggle("gamepad", mode === "gamepad");
+  $("#device").classList.toggle("stick-mouse", mode === "mouse");
   for (const b of $$("#stick-mode .pill-btn")) b.classList.toggle("on", b.dataset.mode === mode);
-  $("#stick-mode-label").textContent = mode === "keys" ? t("CLAVIER") : t("MANETTE");
+  $("#stick-mode-label").textContent = t({ keys: "CLAVIER", gamepad: "MANETTE", mouse: "SOURIS" }[mode]);
   $("#deadzone").value = deadzone;
   $("#dz-val").textContent = deadzone + " %";
+  $("#stick-speed").value = speed;
+  $("#speed-val").textContent = speed + " %";
 }
 
 function setStick(patch, msg) {
   const st = { ...stickCfg(), ...patch };
   if (st.target === "left") delete st.target; // default, kept out of the file
+  if (st.speed === 100) delete st.speed;
   S.dto.stick = st;
   renderStick();
   save(msg);
@@ -904,14 +908,19 @@ for (const id of ["#set-autostart", "#set-minimized", "#set-tray", "#set-overlay
   $(id).addEventListener("change", writeSettings);
 // LCD applets: the shown ones first, in their order, then the hidden ones (default order)
 const APPLETS = [["profile", "Profil actif"], ["profiles", "Liste des profils"], ["media", "Média"], ["clock", "Horloge"],
-  ["stopwatch", "Chronomètre"], ["timer", "Minuteur"], ["system", "Système"]];
+  ["stopwatch", "Chronomètre"], ["timer", "Minuteur"], ["system", "Système"], ["afterburner", "MSI Afterburner"]];
+// what the name alone does not say
+const APPLET_NOTES = {
+  afterburner: "Températures, charge et FPS. Pour choisir les mesures : dans Afterburner, onglet Contrôle, cochez « Afficher sur l'écran LCD du clavier Logitech ».",
+};
 let appletRows = []; // [{ id, on }]
 let appletInfo = []; // from the back end: [{ id, title, script, error }]
 async function fillApplets(shown) {
   try { appletInfo = await invoke("lcd_applet_list"); } catch { appletInfo = []; }
-  if (!appletInfo.length) appletInfo = APPLETS.map(([id]) => ({ id, title: "", script: false, error: null }));
+  if (!appletInfo.length) appletInfo = APPLETS.map(([id]) => ({ id, title: "", script: false, on_request: id === "afterburner", error: null }));
   const known = appletInfo.map((a) => a.id);
-  const on = (shown && shown.length ? shown : known).filter((id) => known.includes(id));
+  const usual = appletInfo.filter((a) => !a.on_request).map((a) => a.id);
+  const on = (shown && shown.length ? shown : usual).filter((id) => known.includes(id));
   appletRows = [...on.map((id) => ({ id, on: true })),
     ...known.filter((id) => !on.includes(id)).map((id) => ({ id, on: false }))];
   renderApplets();
@@ -921,7 +930,8 @@ function renderApplets() {
   const name = (id) => {
     const builtIn = APPLETS.find(([a]) => a === id);
     const a = info(id);
-    return builtIn ? t(builtIn[1])
+    const note = APPLET_NOTES[id] ? `<small class="applet-note">${t(APPLET_NOTES[id])}</small>` : "";
+    return builtIn ? t(builtIn[1]) + note
       : `${esc(a.title)} <em class="applet-tag">LUA</em>${a.error ? `<small class="applet-err">${esc(a.error)}</small>` : ""}`;
   };
   $("#set-applets").innerHTML = appletRows.map((r, i) => `<div class="applet-row">
@@ -1068,10 +1078,12 @@ $("#stick-mode").addEventListener("click", (e) => {
   if (!b || !S.dto) return;
   const mode = b.dataset.mode;
   if (mode === stickCfg().mode) return;
-  // a gamepad stick wants a small dead zone, keys a large one: swap the defaults
+  // a gamepad stick or a pointer wants a small dead zone, keys a large one: swap the defaults
   const dz = stickCfg().deadzone;
-  const deadzone = mode === "gamepad" && dz === 35 ? 15 : mode === "keys" && dz === 15 ? 35 : dz;
-  setStick({ mode, deadzone }, mode === "gamepad" ? t("Stick en mode manette (joystick analogique)") : t("Stick en mode clavier"));
+  const deadzone = mode !== "keys" && dz === 35 ? 15 : mode === "keys" && dz === 15 ? 35 : dz;
+  setStick({ mode, deadzone }, t({
+    keys: "Stick en mode clavier", gamepad: "Stick en mode manette (joystick analogique)", mouse: "Stick en mode souris (il déplace le pointeur)",
+  }[mode]));
   if (mode === "gamepad") checkGamepad();
 });
 
@@ -1437,6 +1449,9 @@ async function boot() {
   });
   $("#deadzone").addEventListener("input", (e) => {
     if (S.dto) setStick({ deadzone: +e.target.value });
+  });
+  $("#stick-speed").addEventListener("input", (e) => {
+    if (S.dto) setStick({ speed: +e.target.value });
   });
 
   await listen("g13", ({ payload: ev }) => {

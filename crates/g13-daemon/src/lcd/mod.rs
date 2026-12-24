@@ -13,6 +13,7 @@
 //!
 //! Like Logitech Gaming Software. Frames are only sent when they change.
 
+pub mod afterburner;
 pub mod applets;
 pub mod i18n;
 pub mod lua;
@@ -29,13 +30,16 @@ use g13_core::{G13Key, G13LcdBuffer, LCD_WIDTH};
 use sysinfo::{MemoryRefreshKind, System};
 
 use crate::engine::{Engine, UiEvent};
-use crate::platform::{self, MediaCommand, MediaInfo, PlaybackStatus};
+use crate::platform::{self, MediaCommand, MediaInfo, PlatformResult, PlaybackStatus, Reading};
 use crate::profiles::ProfileManager;
 
 /// Render period (clock seconds, scrolling titles).
 pub const FRAME: Duration = Duration::from_millis(250);
 /// How long the "profile / menu changed" banner stays.
 pub const BANNER: Duration = Duration::from_millis(1500);
+
+/// How often MSI Afterburner's measurements are read (it renews them every second by default).
+const READINGS: Duration = Duration::from_millis(500);
 
 /// One entry of the profile list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +68,8 @@ pub struct LcdContext<'a> {
     pub sys: SysStats,
     /// Mouse battery (percent, charging) while a mouse is connected.
     pub mouse_battery: Option<(u8, bool)>,
+    /// What MSI Afterburner measures (`None`: not running), read for its applet only.
+    pub readings: Readings,
     /// Increases at every rendered frame (scrolling).
     pub frame: u64,
     /// Language of the texts (that of the GUI).
@@ -71,6 +77,9 @@ pub struct LcdContext<'a> {
     /// Monotonic "now" (stopwatch, timer).
     pub mono: Instant,
 }
+
+/// See [`platform::afterburner_readings`]; shared, not copied at every frame.
+pub type Readings = Arc<PlatformResult<Option<Vec<Reading>>>>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SysStats {
@@ -127,6 +136,15 @@ pub trait Applet: Send {
     fn wants_media(&self) -> bool {
         false
     }
+    /// Needs [`LcdContext::readings`] (read only while it is shown).
+    fn wants_readings(&self) -> bool {
+        false
+    }
+    /// Only shown once the user has chosen it in the settings: of no use to those who
+    /// have not got the program it goes with.
+    fn on_request(&self) -> bool {
+        false
+    }
     fn render(&mut self, lcd: &mut G13LcdBuffer, ctx: &LcdContext<'_>);
 }
 
@@ -147,6 +165,8 @@ pub struct LcdManager {
     sys: System,
     sys_stats: SysStats,
     sys_next: Instant,
+    readings: Readings,
+    readings_next: Instant,
     mouse_battery: Option<(u8, bool)>,
     lang: i18n::LangCell,
     /// Indices of the applets BD cycles through, in order.
@@ -166,6 +186,8 @@ pub struct AppletInfo {
     pub title: String,
     /// A user's Lua script (not a built-in applet).
     pub script: bool,
+    /// Left out until the user chooses it ([`Applet::on_request`]).
+    pub on_request: bool,
     /// Why the script does not run.
     pub error: Option<String>,
 }
@@ -179,7 +201,7 @@ struct Shared {
 
 /// Talks to the LCD manager from any thread (the GUI's settings): which
 /// applets BD shows and in which order (ids of [`Applet::id`]; unknown ids are
-/// ignored, none at all = every applet), reloading the Lua scripts, and the
+/// ignored, none at all = the default ones), reloading the Lua scripts, and the
 /// list of applets. Requests are applied at the next tick.
 #[derive(Debug, Clone, Default)]
 pub struct LcdApplets(Arc<Mutex<Shared>>);
@@ -200,9 +222,19 @@ impl LcdApplets {
     }
 }
 
-/// Every built-in applet id, in the default order.
-pub fn applet_ids() -> Vec<String> {
-    applets::all().iter().map(|a| a.id().to_string()).collect()
+/// Every built-in applet, in the default order, titles in `lang`.
+pub fn built_in(lang: i18n::Lang) -> Vec<AppletInfo> {
+    applets::all().iter().map(|a| info(a.as_ref(), lang)).collect()
+}
+
+fn info(a: &dyn Applet, lang: i18n::Lang) -> AppletInfo {
+    AppletInfo {
+        id: a.id().to_string(),
+        title: a.label(lang),
+        script: a.id().starts_with("lua:"),
+        on_request: a.on_request(),
+        error: a.error().map(str::to_string),
+    }
 }
 
 /// The built-in applets, then one per script of `dir`.
@@ -217,7 +249,8 @@ fn scripts(dir: Option<&Path>) -> Vec<Box<dyn Applet>> {
     files.iter().map(|f| Box::new(lua::LuaApplet::load(f)) as Box<dyn Applet>).collect()
 }
 
-/// `ids` as indices into `applets` (unknown and repeated ids dropped; all when none is left).
+/// `ids` as indices into `applets` (unknown and repeated ids dropped; when none is left,
+/// all but those shown on request).
 fn resolve_order(applets: &[Box<dyn Applet>], ids: &[String]) -> Vec<usize> {
     let mut order: Vec<usize> = Vec::new();
     for id in ids {
@@ -227,7 +260,7 @@ fn resolve_order(applets: &[Box<dyn Applet>], ids: &[String]) -> Vec<usize> {
             order.push(i);
         }
     }
-    if order.is_empty() { (0..applets.len()).collect() } else { order }
+    if order.is_empty() { (0..applets.len()).filter(|&i| !applets[i].on_request()).collect() } else { order }
 }
 
 impl LcdManager {
@@ -240,7 +273,7 @@ impl LcdManager {
         spawn_media_thread(media.clone(), media_wanted.clone(), cmd_rx);
         let now = Instant::now();
         let applets = load_applets(scripts_dir.as_deref());
-        let order = (0..applets.len()).collect();
+        let order = resolve_order(&applets, &[]);
         let me = Self {
             applets,
             order,
@@ -259,6 +292,8 @@ impl LcdManager {
             sys: System::new(),
             sys_stats: SysStats::default(),
             sys_next: now,
+            readings: Arc::new(Ok(None)),
+            readings_next: now,
             mouse_battery: None,
             lang: i18n::LangCell::default(),
         };
@@ -269,16 +304,7 @@ impl LcdManager {
     /// Update the list the settings show.
     fn publish_list(&self) {
         let lang = self.lang.get();
-        let list = self
-            .applets
-            .iter()
-            .map(|a| AppletInfo {
-                id: a.id().to_string(),
-                title: a.label(lang),
-                script: a.id().starts_with("lua:"),
-                error: a.error().map(str::to_string),
-            })
-            .collect();
+        let list = self.applets.iter().map(|a| info(a.as_ref(), lang)).collect();
         self.control.0.lock().unwrap().list = list;
     }
 
@@ -334,6 +360,7 @@ impl LcdManager {
             media: current_media(&self.media),
             sys: self.sys_stats,
             mouse_battery: self.mouse_battery,
+            readings: self.readings.clone(),
             frame: self.frame,
             lang: self.lang.get(),
             mono: Instant::now(),
@@ -466,6 +493,16 @@ impl LcdManager {
                 mem_total: self.sys.total_memory(),
             };
         }
+        if self.applets[self.current].wants_readings() && now >= self.readings_next {
+            self.readings_next = now + READINGS;
+            let read = platform::afterburner_readings();
+            if let Err(e) = &read
+                && *self.readings != read
+            {
+                log::warn!("MSI Afterburner: {e}");
+            }
+            self.readings = Arc::new(read);
+        }
 
         let ctx = self.context(engine, profiles);
         let mut lcd = G13LcdBuffer::new();
@@ -544,6 +581,34 @@ fn spawn_media_thread(slot: MediaSlot, wanted: Arc<AtomicBool>, commands: Receiv
     }
 }
 
+/// What the applets' tests draw from.
+#[cfg(test)]
+fn test_context<'a>() -> LcdContext<'a> {
+    use chrono::TimeZone;
+    LcdContext {
+        profile_name: "WARDOGS",
+        profile_default: false,
+        bank: "M2",
+        game: Some("wardogs.exe"),
+        game_matched: true,
+        pinned: None,
+        active_id: "wardogs",
+        profiles: vec![
+            ProfileItem { id: "demo".into(), name: "Default".into() },
+            ProfileItem { id: "wardogs".into(), name: "WARDOGS".into() },
+            ProfileItem { id: "fps".into(), name: "FPS".into() },
+        ],
+        now: Local.with_ymd_and_hms(2026, 10, 16, 21, 47, 5).unwrap(),
+        media: None,
+        sys: SysStats { cpu: 42.0, mem_used: 8 << 30, mem_total: 32 << 30 },
+        mouse_battery: Some((93, true)),
+        readings: Arc::new(Ok(None)),
+        frame: 0,
+        lang: i18n::Lang::Fr,
+        mono: Instant::now(),
+    }
+}
+
 #[cfg(test)]
 mod order_tests {
     use super::*;
@@ -552,11 +617,64 @@ mod order_tests {
     fn applet_order_from_settings() {
         let all = applets::all();
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(applet_ids(), ["profile", "profiles", "media", "clock", "stopwatch", "timer", "system"]);
+        let known: Vec<String> = built_in(i18n::Lang::Fr).into_iter().map(|a| a.id).collect();
+        assert_eq!(known[..7], ["profile", "profiles", "media", "clock", "stopwatch", "timer", "system"]);
+        assert_eq!(known.get(7).map(String::as_str), cfg!(windows).then_some("afterburner"));
         // chosen order, unknown and repeated ids dropped
         assert_eq!(resolve_order(&all, &ids(&["timer", "nope", "clock", "timer"])), [5, 3]);
-        // nothing usable: every applet
-        assert_eq!(resolve_order(&all, &ids(&["nope"])), (0..all.len()).collect::<Vec<_>>());
-        assert_eq!(resolve_order(&all, &[]), (0..all.len()).collect::<Vec<_>>());
+        // nothing usable: every applet but those shown on request
+        assert_eq!(resolve_order(&all, &ids(&["nope"])), (0..7).collect::<Vec<_>>());
+        assert_eq!(resolve_order(&all, &[]), (0..7).collect::<Vec<_>>());
+        if platform::AFTERBURNER {
+            assert_eq!(resolve_order(&all, &ids(&["afterburner", "clock"])), [7, 3]);
+        }
+    }
+
+    /// From another program's shared memory to the image sent to the G13.
+    #[cfg(windows)]
+    #[test]
+    fn afterburner_reaches_the_screen_once_chosen() {
+        use crate::platform::mock::RecordingInjector;
+        use crate::platform::windows::afterburner::fake;
+        use crate::profiles::ProfileStore;
+        let gpu = |value| Reading {
+            source: Some(0),
+            gpu: Some(0),
+            name: "GPU temperature".into(),
+            local_name: "Température GPU".into(),
+            unit: "°C".into(),
+            local_unit: "°C".into(),
+            decimals: 0,
+            value: Some(value),
+            on_lcd: true,
+        };
+        let mut profiles = ProfileManager::new(ProfileStore::builtin(), None);
+        let (tx, _dev) = channel();
+        let mut engine = Engine::new(Arc::new(RecordingInjector::new()), tx, Default::default());
+        let mut lcd = LcdManager::new(engine.subscribe(), None);
+        lcd.tick(&mut engine, &mut profiles);
+        assert_eq!(lcd.applets[lcd.current].id(), "profile");
+        let Ok(mut shared) = fake::Shared::new(fake::bytes(&[gpu(39.0)]).len()) else {
+            return; // the real one is running here
+        };
+        shared.write(&fake::bytes(&[gpu(39.0)]));
+        lcd.applets_control().set_order(vec!["afterburner".into()]);
+        lcd.tick(&mut engine, &mut profiles);
+        assert_eq!(lcd.applets[lcd.current].id(), "afterburner");
+        assert_eq!(*lcd.readings, Ok(Some(vec![gpu(39.0)])));
+        // the values change, then Afterburner is closed
+        let mut next = |lcd: &mut LcdManager| {
+            lcd.banner = None;
+            (lcd.next, lcd.readings_next) = (Instant::now(), Instant::now());
+            lcd.tick(&mut engine, &mut profiles);
+            lcd.last.expect("an image")
+        };
+        let first = next(&mut lcd);
+        shared.write(&fake::bytes(&[gpu(74.0)]));
+        let second = next(&mut lcd);
+        drop(shared);
+        let closed = next(&mut lcd);
+        assert_eq!(*lcd.readings, Ok(None));
+        assert!(first != second && second != closed);
     }
 }

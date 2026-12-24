@@ -119,6 +119,7 @@
         <div class="pill" id="stick-mode">
           <button class="pill-btn" data-mode="keys" title="Stick en mode clavier : les 4 directions sont des touches assignables"><svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg></button>
           <button class="pill-btn" data-mode="gamepad" title="Stick en mode manette : il devient le joystick analogique d'une manette Xbox 360 virtuelle"><svg viewBox="0 0 24 24"><path d="M6 9h4M8 7v4M15 10h.01M18 8h.01"/><path d="M17.3 5H6.7a4 4 0 0 0-4 3.6L2 15a3 3 0 0 0 5.2 2l1.5-1.5h6.6l1.5 1.5A3 3 0 0 0 22 15l-.7-6.4A4 4 0 0 0 17.3 5z"/></svg></button>
+          <button class="pill-btn" data-mode="mouse" title="Stick en mode souris : il déplace le pointeur, d'autant plus vite qu'il est poussé loin"><svg viewBox="0 0 24 24"><path d="M5 3l14 8-6 1.8L10 19z"/></svg></button>
         </div>
         <span class="soon" id="stick-mode-label">CLAVIER</span>
       </div>
@@ -497,7 +498,7 @@
       <span>Extinction après inactivité (minutes, 0 = jamais)</span>
       <input type="number" id="light-idle" min="0" max="1440" step="1" class="num-input">
     </div>
-    <p class="muted small-print">Pour tous les profils et tous les menus. La respiration part de la couleur du menu affiché. Après l'extinction, le premier appui sur une touche du G13 rallume le rétroéclairage (et fait aussi son action).</p>
+    <p class="muted small-print">Pour tous les profils et tous les menus. La respiration part de la couleur du menu affiché. L'effet se met en pause, lumière allumée, quand vous utilisez les boutons de l'écran, et reprend 8 secondes après le dernier appui. Après l'extinction, le premier appui sur une touche du G13 rallume le rétroéclairage (et fait aussi son action).</p>
     <div class="set-dir">
       <span class="cap">ÉCRAN LCD</span>
     </div>

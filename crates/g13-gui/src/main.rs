@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use g13_daemon::engine::UiEvent;
 use g13_daemon::headset::{HeadsetCommand, HeadsetStatus};
+use g13_daemon::lcd::AppletInfo;
 use g13_daemon::mouse::{Lighting, MouseCommand, MouseSettings, MouseStatus, SoftProfile};
 use g13_core::G13Key;
 use g13_daemon::profiles::FileDto;
@@ -482,7 +483,7 @@ struct SettingsView {
     auto_backup_keep: u32,
     /// Date of the newest scheduled backup.
     last_backup: Option<String>,
-    /// LCD applets shown, in order (never empty: the default is every applet).
+    /// LCD applets shown, in order (never empty: see [`lcd_applets`]).
     lcd_applets: Vec<String>,
     backlight: LightConfig,
 }
@@ -507,29 +508,30 @@ fn get_settings(app: AppHandle, state: State<AppState>) -> SettingsView {
     }
 }
 
-/// Every LCD applet id: the built-ins, then the users' scripts.
-fn known_applets(state: &AppState) -> Vec<String> {
+/// Every LCD applet: the built-ins, then the users' scripts.
+fn known_applets(state: &AppState) -> Vec<AppletInfo> {
     match state.runtime.lock().unwrap().as_ref() {
-        Some(rt) => rt.lcd_applet_list().into_iter().map(|a| a.id).collect(),
-        None => g13_daemon::lcd::applet_ids(),
+        Some(rt) => rt.lcd_applet_list(),
+        None => g13_daemon::lcd::built_in(Default::default()),
     }
 }
 
-/// `saved` reduced to `known` ids, or every applet when none is left.
-fn lcd_applets(saved: &[String], known: &[String]) -> Vec<String> {
+/// `saved` reduced to `known` ids; when none is left, every applet but those only
+/// shown on request (MSI Afterburner).
+fn lcd_applets(saved: &[String], known: &[AppletInfo]) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for id in saved {
-        if known.contains(id) && !ids.contains(id) {
+        if known.iter().any(|a| a.id == *id) && !ids.contains(id) {
             ids.push(id.clone());
         }
     }
-    if ids.is_empty() { known.to_vec() } else { ids }
+    if ids.is_empty() { known.iter().filter(|a| !a.on_request).map(|a| a.id.clone()).collect() } else { ids }
 }
 
 /// Every LCD applet for the settings: built-ins and scripts (title, error).
 #[tauri::command]
-fn lcd_applet_list(state: State<AppState>) -> Vec<g13_daemon::lcd::AppletInfo> {
-    state.runtime.lock().unwrap().as_ref().map(|rt| rt.lcd_applet_list()).unwrap_or_default()
+fn lcd_applet_list(state: State<AppState>) -> Vec<AppletInfo> {
+    known_applets(&state)
 }
 
 /// Read the Lua applets again; the list is up to date a moment later.

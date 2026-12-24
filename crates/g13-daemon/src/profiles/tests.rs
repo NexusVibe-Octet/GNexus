@@ -133,7 +133,8 @@ fn invalid_files_are_rejected_with_context() {
         ("name = 'x'\nnmae = 'typo'", "nmae"),
         ("name = 'x'\n[banks.M4]\n", "M4"),
         ("name = 'x'\n[stick]\ndeadzone = 99\n", "deadzone"),
-        ("name = 'x'\n[stick]\nmode = 'mouse'\n", "mouse"),
+        ("name = 'x'\n[stick]\nmode = 'wheel'\n", "wheel"),
+        ("name = 'x'\n[stick]\nmode = 'mouse'\nspeed = 5\n", "speed"),
     ];
     for (text, needle) in cases {
         let err = from_toml(text).expect_err(text).0;
@@ -356,11 +357,25 @@ fn manager_switches_on_focus_and_releases_held_keys() {
 }
 
 #[test]
+fn mouse_stick_round_trip() {
+    let text = "name = \"p\"\n[stick]\nmode = \"mouse\"\ndeadzone = 15\nspeed = 130\n";
+    let doc = format::from_toml(text).unwrap();
+    assert_eq!(doc.profile.stick, StickConfig { mode: StickMode::Mouse, deadzone: 0.15, speed: 1.3, ..StickConfig::default() });
+    assert!(!doc.profile.uses_pad());
+    let out = format::to_toml(&doc).unwrap();
+    assert!(out.contains("mode = \"mouse\"") && out.contains("speed = 130"), "{out}");
+    assert_eq!(format::from_toml(&out).unwrap(), doc);
+    // 100 % is the default: not written
+    let plain = format::to_toml(&format::from_toml("name = \"p\"\n[stick]\nmode = \"mouse\"\n").unwrap()).unwrap();
+    assert!(!plain.contains("speed"), "{plain}");
+}
+
+#[test]
 fn gamepad_profile_round_trip() {
     let text = "name = \"p\"\n[stick]\nmode = \"gamepad\"\ndeadzone = 12\ntarget = \"right\"\n\n[banks.M1]\nG1 = { pad = \"A\" }\nG2 = { pad = \"l3\" }\n";
     let doc = format::from_toml(text).unwrap();
     let p = &doc.profile;
-    assert_eq!(p.stick, StickConfig { mode: StickMode::Gamepad, deadzone: 0.12, target: PadStick::Right });
+    assert_eq!(p.stick, StickConfig { mode: StickMode::Gamepad, deadzone: 0.12, target: PadStick::Right, ..StickConfig::default() });
     assert_eq!(p.bank(MBank::M1).get(K::G2), &Action::Pad(PadButton::LS));
     assert!(p.uses_pad());
     let out = format::to_toml(&doc).unwrap();

@@ -1,15 +1,24 @@
 //! Checks on a real G13 (G Nexus may stay open: every handle gets its own copy of the reports).
 //!
 //! ```text
+//! g13-lab reports   # every report the G13 declares, and what its feature reports hold (reads only)
 //! g13-lab light     # status bits of the input report when the backlight goes black, then back
 //! g13-lab timing    # how long a backlight report takes, alone and next to LCD images
 //! g13-lab effect    # the engine's breathing effect, off after a minute, menu colour on exit
+//! g13-lab pointer   # how regular the moves of the stick's mouse mode are (the real pointer stays put)
+//! g13-lab afterburner         # what MSI Afterburner measures, as its LCD applet gets it
+//! g13-lab afterburner fake 60 # stand in for it with moving values, for 60 s (no G13 needed)
 //! ```
 
 use std::time::{Duration, Instant};
 
 use g13_core::{BacklightReport, G13_PID, G13LcdBuffer, RgbColor};
 use g13_daemon::engine::backlight::{Effect, LightConfig};
+use g13_daemon::engine::stick_mouse::StickMouse;
+use g13_daemon::keycode::{KeyCode, MouseButton};
+use g13_daemon::platform::{self, InputInjector, PlatformResult};
+#[cfg(windows)]
+use g13_daemon::platform::Reading;
 use g13_daemon::runtime::{Runtime, RuntimeOptions};
 use g13_daemon::usb;
 use hidapi::HidDevice;
@@ -49,11 +58,147 @@ fn stats(what: &str, mut v: Vec<Duration>) {
     println!("  {what:<34} médiane {:.2} ms, 95 % {:.2} ms, max {:.2} ms", at(50), at(95), at(100));
 }
 
+/// Notes when the pointer would have moved.
+#[derive(Default)]
+struct Moves(std::sync::Mutex<Vec<(Instant, i32)>>);
+
+impl InputInjector for Moves {
+    fn key(&self, _: KeyCode, _: bool) -> PlatformResult {
+        Ok(())
+    }
+    fn mouse_button(&self, _: MouseButton, _: bool) -> PlatformResult {
+        Ok(())
+    }
+    fn mouse_wheel(&self, _: i32, _: bool) -> PlatformResult {
+        Ok(())
+    }
+    fn mouse_move(&self, dx: i32, _: i32) -> PlatformResult {
+        self.0.lock().unwrap().push((Instant::now(), dx));
+        Ok(())
+    }
+}
+
+/// What the G13 says it can do: the reports of its HID descriptor, by kind and id.
+fn reports(dev: &HidDevice) {
+    let mut d = vec![0u8; hidapi::MAX_REPORT_DESCRIPTOR_SIZE];
+    let n = dev.get_report_descriptor(&mut d).expect("descripteur");
+    d.truncate(n);
+    println!("descripteur ({n} octets) : {d:02X?}");
+    // items of the HID descriptor: only the ones that give the size of the reports
+    let (mut id, mut size, mut count, mut usage) = (0u32, 0u32, 0u32, Vec::new());
+    let mut features = Vec::new();
+    let mut i = 0;
+    while i < d.len() {
+        let len = [0usize, 1, 2, 4][usize::from(d[i] & 3)];
+        let v = d[i + 1..(i + 1 + len).min(d.len())].iter().rev().fold(0u32, |a, &b| a << 8 | u32::from(b));
+        match d[i] & 0xFC {
+            0x84 => id = v,
+            0x74 => size = v,
+            0x94 => count = v,
+            0x08 => usage.push(v),
+            k @ (0x80 | 0x90 | 0xB0) => {
+                let kind = if k == 0x80 { "entrée" } else if k == 0x90 { "sortie" } else { "feature" };
+                println!("  {kind:<8} {id:#04x} : {count} x {size} bits, usage {usage:02X?}");
+                if k == 0xB0 && !features.contains(&(id as u8)) {
+                    features.push(id as u8);
+                }
+                usage.clear();
+            }
+            0xA0 | 0xC0 => usage.clear(),
+            _ => {}
+        }
+        i += 1 + len;
+    }
+    for id in features {
+        let mut b = [0u8; 65];
+        b[0] = id;
+        match dev.get_feature_report(&mut b) {
+            Ok(n) => println!("  feature {id:#04x} contient {:02X?}", &b[..n]),
+            Err(e) => println!("  feature {id:#04x} : {e}"),
+        }
+    }
+}
+
+fn afterburner() {
+    let t = Instant::now();
+    let read = platform::afterburner_readings();
+    let took = t.elapsed();
+    match read {
+        Ok(Some(all)) => {
+            println!("{} mesures, lues en {:.3} ms (* = cochée pour l'écran LCD)", all.len(), took.as_secs_f64() * 1000.0);
+            for r in all {
+                let value = r.value.map_or("-".into(), |v| format!("{v:.*}", r.decimals));
+                let id = r.source.map_or("?".into(), |s| format!("{s:#04x}"));
+                let gpu = r.gpu.map_or(String::new(), |g| format!(" carte {g}"));
+                println!("{} {id:>5}{gpu}  {} / {} : {value} {}", if r.on_lcd { "*" } else { " " }, r.name, r.local_name, r.local_unit);
+            }
+        }
+        Ok(None) => println!("MSI Afterburner n'est pas lancé"),
+        Err(e) => println!("{e}"),
+    }
+}
+
+/// The same shared memory as Afterburner's, for the running G Nexus to show.
+#[cfg(windows)]
+fn fake_afterburner(length: Duration) {
+    use g13_daemon::platform::windows::afterburner::fake;
+    let start = Instant::now();
+    let values = || {
+        let wave = |low: f32, high: f32, period: f32| {
+            let phase = start.elapsed().as_secs_f32() / period * std::f32::consts::TAU;
+            Some(low + (high - low) * (0.5 - 0.5 * phase.cos()))
+        };
+        let r = |source, gpu, name: &str, unit: &str, value| Reading {
+            source: Some(source),
+            gpu,
+            name: name.into(),
+            local_name: name.into(),
+            unit: unit.into(),
+            local_unit: unit.into(),
+            decimals: 0,
+            value,
+            on_lcd: false,
+        };
+        [
+            r(0x00, Some(0), "GPU temperature", "°C", wave(39.0, 74.0, 40.0)),
+            r(0x30, Some(0), "GPU usage", "%", wave(1.0, 100.0, 15.0)),
+            r(0x80, None, "CPU temperature", "°C", wave(38.0, 81.0, 30.0)),
+            r(0x90, None, "CPU usage", "%", wave(2.0, 64.0, 11.0)),
+            r(0x50, None, "Framerate", "FPS", wave(97.0, 165.0, 9.0)),
+            r(0x52, None, "Framerate Min", "FPS", Some(97.0)),
+            r(0x53, None, "Framerate Avg", "FPS", Some(131.0)),
+        ]
+    };
+    let mut shared = match fake::Shared::new(fake::bytes(&values()).len()) {
+        Ok(s) => s,
+        Err(e) => return println!("{e}"),
+    };
+    println!("fausses mesures partagées pendant {} s", length.as_secs());
+    while start.elapsed() < length {
+        shared.write(&fake::bytes(&values()));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[cfg(not(windows))]
+fn fake_afterburner(_: Duration) {
+    println!("Windows seulement");
+}
+
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
+    if cmd == "afterburner" {
+        return match std::env::args().nth(2).as_deref() {
+            Some("fake") => {
+                fake_afterburner(Duration::from_secs(std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(60)))
+            }
+            _ => afterburner(),
+        };
+    }
     let dev = open();
     let before = color(&dev).unwrap_or(RgbColor::WHITE);
     match cmd.as_str() {
+        "reports" => reports(&dev),
         "light" => {
             bits(&dev, "au repos");
             for (what, c) in [("noir", RgbColor::BLACK), ("couleur d'avant", before), ("1,1,1", RgbColor::new(1, 1, 1))] {
@@ -133,7 +278,21 @@ fn main() {
             color(&dev);
             let _ = std::fs::remove_dir_all(dir);
         }
-        _ => eprintln!("g13-lab light | timing | effect"),
+        "pointer" => {
+            let moves = std::sync::Arc::new(Moves::default());
+            let mut m = StickMouse::new(moves.clone());
+            let start = Instant::now();
+            m.set((1000.0, 0.0));
+            std::thread::sleep(Duration::from_secs(5));
+            m.set((0.0, 0.0));
+            let took = start.elapsed().as_secs_f64();
+            drop(m);
+            let v = moves.0.lock().unwrap();
+            println!("  premier mouvement après {:.1} ms", (v[0].0 - start).as_secs_f64() * 1000.0);
+            stats("entre deux mouvements", v.windows(2).map(|w| w[1].0 - w[0].0).collect());
+            println!("  {} px en {took:.2} s (1000 px/s demandés)", v.iter().map(|m| m.1).sum::<i32>());
+        }
+        _ => eprintln!("g13-lab light | timing | effect | pointer"),
     }
     set(&dev, before);
 }

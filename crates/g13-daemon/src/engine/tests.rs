@@ -283,6 +283,93 @@ fn stick_released_on_disconnect_and_ignored_in_gamepad_mode() {
     assert!(r.inj.take().is_empty(), "no key, and no gamepad while the G13 is not connected");
 }
 
+// ---- stick (mouse mode) ---------------------------------------------------------
+
+fn mouse_profile() -> Profile {
+    let mut p = stick_profile();
+    p.stick.mode = StickMode::Mouse;
+    p.stick.deadzone = 0.15;
+    p
+}
+
+/// Speed asked of the pointer.
+fn pointer(r: &Rig) -> (f32, f32) {
+    r.engine.mouse.speed()
+}
+
+#[test]
+fn stick_moves_the_pointer_in_mouse_mode() {
+    let mut r = rig(mouse_profile());
+    r.engine.handle(DeviceEvent::Connected);
+    stick(&mut r.engine, 0x7C, 0x7A); // near the centre
+    assert_eq!(pointer(&r), (0.0, 0.0));
+    stick(&mut r.engine, 0xFF, 0x80); // full right
+    let (x, y) = pointer(&r);
+    assert!(x > 900.0 && y.abs() < 20.0, "{x} {y}");
+    stick(&mut r.engine, 0x80, 0x00); // full up
+    assert!(pointer(&r).1 < -900.0);
+    thread::sleep(Duration::from_millis(60));
+    let seen = r.inj.take();
+    assert!(!seen.is_empty() && seen.iter().all(|e| matches!(e, Injected::Move(..))), "no key, no gamepad: {seen:?}");
+    stick(&mut r.engine, 0x80, 0x80);
+    assert_eq!(pointer(&r), (0.0, 0.0));
+}
+
+#[test]
+fn pointer_speed_follows_the_profile() {
+    let mut p = mouse_profile();
+    p.stick.speed = 0.5;
+    let mut r = rig(p);
+    r.engine.handle(DeviceEvent::Connected);
+    stick(&mut r.engine, 0xFF, 0x80);
+    assert!((450.0..=500.0).contains(&pointer(&r).0), "{:?}", pointer(&r));
+}
+
+#[test]
+fn pointer_stops_on_disconnect_profile_change_and_shutdown() {
+    let mut r = rig(mouse_profile());
+    r.engine.handle(DeviceEvent::Connected);
+    stick(&mut r.engine, 0xFF, 0x80);
+    r.engine.handle(DeviceEvent::Disconnected);
+    assert_eq!(pointer(&r), (0.0, 0.0));
+
+    r.engine.handle(DeviceEvent::Connected);
+    stick(&mut r.engine, 0xFF, 0x80);
+    r.engine.set_profile(stick_profile());
+    assert_eq!(pointer(&r), (0.0, 0.0));
+
+    // taken over while pushed (it held a key): waits for the centre
+    r.engine.set_profile(mouse_profile());
+    assert_eq!(pointer(&r), (0.0, 0.0));
+    r.engine.tick();
+    stick(&mut r.engine, 0xF0, 0x80);
+    assert_eq!(pointer(&r), (0.0, 0.0));
+    stick(&mut r.engine, 0x80, 0x80);
+    stick(&mut r.engine, 0xF0, 0x80);
+    assert!(pointer(&r).0 > 0.0);
+
+    // the same mode again (profile edited): goes on
+    r.engine.set_profile(mouse_profile());
+    assert!(pointer(&r).0 > 0.0);
+    r.engine.shutdown();
+    assert_eq!(pointer(&r), (0.0, 0.0));
+}
+
+#[test]
+fn clicking_the_stick_holds_the_pointer_still_then_lets_it_drag() {
+    let mut r = rig(mouse_profile());
+    r.engine.handle(DeviceEvent::Connected);
+    stick(&mut r.engine, 0x80, 0x80);
+    press(&mut r.engine, K::StickClick);
+    stick(&mut r.engine, 0x80, 0x00); // the tilt of the click
+    assert_eq!(pointer(&r), (0.0, 0.0));
+    thread::sleep(super::STICK_CLICK_GRACE + Duration::from_millis(20));
+    r.engine.tick(); // still pushed: a drag
+    assert!(pointer(&r).1 < 0.0);
+    release(&mut r.engine, K::StickClick);
+    assert_eq!(pointer(&r), (0.0, 0.0));
+}
+
 // ---- virtual gamepad ----------------------------------------------------------
 
 #[test]
@@ -671,6 +758,26 @@ fn an_effect_goes_on_over_menus_and_profiles_and_ends_on_the_menu_colour() {
     assert!(colors(&r.dev).is_empty());
     r.engine.handle(DeviceEvent::LightButton { on: true });
     r.engine.shutdown();
+    assert_eq!(colors(&r.dev), vec![RgbColor::BLUE]);
+}
+
+#[test]
+fn breathing_waits_while_the_lcd_buttons_are_used() {
+    let mut r = rig(two_bank_profile());
+    r.engine.handle(DeviceEvent::Connected);
+    r.engine.set_backlight(LightConfig { effect: Effect::Breathing, breathing_ms: 1_000, ..LightConfig::default() });
+    run_for(&mut r.engine, 300);
+    assert_ne!(colors(&r.dev).last(), Some(&RgbColor::RED), "on its way down");
+    press(&mut r.engine, K::Light);
+    release(&mut r.engine, K::Light);
+    assert_eq!(colors(&r.dev), vec![RgbColor::RED], "lit at once");
+    run_for(&mut r.engine, 200);
+    press(&mut r.engine, K::L1);
+    release(&mut r.engine, K::L1);
+    run_for(&mut r.engine, 200);
+    assert!(colors(&r.dev).is_empty(), "and stays so");
+    // the menu chosen meanwhile shows in full
+    press(&mut r.engine, K::M2);
     assert_eq!(colors(&r.dev), vec![RgbColor::BLUE]);
 }
 

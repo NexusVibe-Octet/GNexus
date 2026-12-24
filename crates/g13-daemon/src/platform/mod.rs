@@ -389,6 +389,45 @@ pub fn default_foreground_watcher() -> Box<dyn ForegroundWatcher> {
 }
 
 // ---------------------------------------------------------------------------
+// MSI Afterburner (LCD applet)
+// ---------------------------------------------------------------------------
+
+/// One thing MSI Afterburner measures.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    /// What it is, by Afterburner's own numbers (`0x00` GPU temperature, `0x90` CPU usage…).
+    pub source: Option<u32>,
+    /// Graphics card it belongs to (0 = the first one).
+    pub gpu: Option<u32>,
+    /// In English, then as Afterburner shows it ("GPU temperature", "Température GPU").
+    pub name: String,
+    pub local_name: String,
+    pub unit: String,
+    pub local_unit: String,
+    /// Digits to show after the point.
+    pub decimals: usize,
+    /// `None`: nothing to show for now (no game running, for a frame rate).
+    pub value: Option<f32>,
+    /// The user chose, in Afterburner, to show it on the Logitech keyboard's LCD.
+    pub on_lcd: bool,
+}
+
+/// Can MSI Afterburner run on this system? Its applet is left out elsewhere.
+pub const AFTERBURNER: bool = cfg!(windows);
+
+/// What MSI Afterburner measures now, `None` when it is not running.
+pub fn afterburner_readings() -> PlatformResult<Option<Vec<Reading>>> {
+    #[cfg(windows)]
+    {
+        windows::afterburner::readings()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(PlatformError::Unsupported("MSI Afterburner"))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Media (LCD media applet)
 // ---------------------------------------------------------------------------
 

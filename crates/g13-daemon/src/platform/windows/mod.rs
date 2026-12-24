@@ -1,5 +1,6 @@
 //! Native Windows back-ends (Win32 via `windows-sys`).
 
+pub mod afterburner;
 pub mod audio;
 pub mod elevate;
 pub mod foreground;

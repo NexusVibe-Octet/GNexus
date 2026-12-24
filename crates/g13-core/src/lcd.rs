@@ -246,6 +246,7 @@ const CIRC: &[(usize, usize)] = &[(2, 0), (1, 1), (3, 1)];
 const DIAER: &[(usize, usize)] = &[(1, 0), (3, 0)];
 const CEDIL: &[(usize, usize)] = &[(2, 7)];
 const TILDE: &[(usize, usize)] = &[(1, 1), (2, 0), (3, 1), (4, 0)];
+const DEGREE: &[(usize, usize)] = &[(2, 0), (1, 1), (3, 1), (2, 2)];
 const NONE: &[(usize, usize)] = &[];
 
 /// Characters the 5x7 font can show (ASCII + the accented letters below).
@@ -291,6 +292,7 @@ fn decompose(c: char) -> (char, &'static [(usize, usize)]) {
         '“' | '”' | '«' | '»' => ('"', NONE),
         '–' | '—' => ('-', NONE),
         '…' => ('.', NONE),
+        '°' => (' ', DEGREE),
         _ => (c, NONE),
     }
 }
@@ -406,6 +408,9 @@ mod tests {
         let mut b = G13LcdBuffer::new();
         b.draw_char(0, 0, 'é');
         assert!(b.get_pixel(3, 0) && b.get_pixel(2, 1), "acute accent");
+        let mut d = G13LcdBuffer::new();
+        d.draw_char(0, 0, '°');
+        assert!(drawable('°') && d.get_pixel(1, 1) && d.get_pixel(3, 1), "degree sign");
         for x in 0..5 {
             for y in 2..7 {
                 assert_eq!(a.get_pixel(x, y), b.get_pixel(x, y), "same letter body");

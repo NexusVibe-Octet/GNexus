@@ -1,5 +1,6 @@
 //! The built-in applets, in their default BD cycle order: Profil, Profils,
-//! Média, Horloge, Chrono, Minuteur, Système (the user may hide or reorder them).
+//! Média, Horloge, Chrono, Minuteur, Système (the user may hide or reorder them), then
+//! those shown on request only: MSI Afterburner ([`super::afterburner`], Windows).
 
 use std::time::{Duration, Instant};
 
@@ -7,11 +8,12 @@ use chrono::{Datelike, Timelike};
 use g13_core::{G13LcdBuffer, LCD_HEIGHT, LCD_WIDTH};
 
 use super::i18n::{self, tr};
+use super::afterburner::Afterburner;
 use super::{Applet, LcdAction, LcdContext};
-use crate::platform::{MediaCommand, PlaybackStatus};
+use crate::platform::{self, MediaCommand, PlaybackStatus};
 
 pub fn all() -> Vec<Box<dyn Applet>> {
-    vec![
+    let mut all: Vec<Box<dyn Applet>> = vec![
         Box::new(Status),
         Box::new(Profiles::default()),
         Box::new(Media),
@@ -19,7 +21,11 @@ pub fn all() -> Vec<Box<dyn Applet>> {
         Box::new(Stopwatch::default()),
         Box::new(Timer::default()),
         Box::new(SystemMon),
-    ]
+    ];
+    if platform::AFTERBURNER {
+        all.push(Box::new(Afterburner::default()));
+    }
+    all
 }
 
 /// Index of the profile list in [`all`].
@@ -37,7 +43,7 @@ pub(super) fn header(lcd: &mut G13LcdBuffer, left: &str, right: &str) {
     lcd.invert_rect(0, 0, W, 9);
 }
 
-fn centered(lcd: &mut G13LcdBuffer, y: usize, text: &str, scale: usize) {
+pub(super) fn centered(lcd: &mut G13LcdBuffer, y: usize, text: &str, scale: usize) {
     let w = G13LcdBuffer::text_width(text, scale).min(W);
     lcd.draw_text_scaled((W - w) / 2, y, text, scale);
 }
@@ -61,7 +67,7 @@ pub fn softkeys(lcd: &mut G13LcdBuffer, keys: [&str; 4]) {
 }
 
 /// One line of text, scrolling horizontally when wider than `width`.
-fn marquee(lcd: &mut G13LcdBuffer, x: usize, y: usize, width: usize, text: &str, frame: u64) {
+pub(super) fn marquee(lcd: &mut G13LcdBuffer, x: usize, y: usize, width: usize, text: &str, frame: u64) {
     let text = text.trim();
     let tw = G13LcdBuffer::text_width(text, 1);
     if tw <= width {
@@ -527,32 +533,11 @@ impl Applet for SystemMon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lcd::{ProfileItem, SysStats};
+    use crate::lcd::test_context;
     use crate::platform::MediaInfo;
-    use chrono::TimeZone;
 
     fn ctx<'a>(media: Option<MediaInfo>, pinned: Option<&'a str>) -> LcdContext<'a> {
-        LcdContext {
-            profile_name: "WARDOGS",
-            profile_default: false,
-            bank: "M2",
-            game: Some("wardogs.exe"),
-            game_matched: true,
-            pinned,
-            active_id: "wardogs",
-            profiles: vec![
-                ProfileItem { id: "demo".into(), name: "Default".into() },
-                ProfileItem { id: "wardogs".into(), name: "WARDOGS".into() },
-                ProfileItem { id: "fps".into(), name: "FPS".into() },
-            ],
-            now: chrono::Local.with_ymd_and_hms(2026, 10, 16, 21, 47, 5).unwrap(),
-            media,
-            sys: SysStats { cpu: 42.0, mem_used: 8 << 30, mem_total: 32 << 30 },
-            mouse_battery: Some((93, true)),
-            frame: 0,
-            lang: i18n::Lang::Fr,
-            mono: Instant::now(),
-        }
+        LcdContext { media, pinned, ..test_context() }
     }
 
     #[test]

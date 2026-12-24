@@ -40,7 +40,7 @@ use std::fmt::Write as _;
 use indexmap::IndexMap;
 
 use super::ProfileError;
-use super::format::{ActionDto, BankDto, FileDto, MacroDto, ModeDto};
+use super::format::{ActionDto, BankDto, FileDto, MacroDto, ModeDto, StickModeDto};
 use super::rules::MatchRule;
 use crate::engine::bindings::{Input, MBank};
 use crate::engine::macros::MIN_LOOP_PERIOD;
@@ -747,6 +747,12 @@ pub fn export(dto: &FileDto) -> (String, Vec<String>) {
     let labels: usize = MBank::ALL.iter().map(|b| dto.banks.get(*b).labels.len()).sum();
     if labels > 0 {
         skipped.push(format!("noms donnés aux touches ({labels}) : LGS n'en a pas"));
+    }
+
+    match dto.stick.as_ref().map(|s| s.mode).unwrap_or_default() {
+        StickModeDto::Keys => {}
+        StickModeDto::Gamepad => skipped.push("stick en mode manette : à régler dans LGS".into()),
+        StickModeDto::Mouse => skipped.push("stick en mode souris : à régler dans LGS".into()),
     }
 
     // LGS links a profile to one program, by its path: no window title, no second rule

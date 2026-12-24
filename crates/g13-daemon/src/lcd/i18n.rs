@@ -89,6 +89,17 @@ const TR: &[(&str, [&str; 4])] = &[
     ("SYSTEME", ["SYSTEM", "SYSTEM", "SISTEMA", "SISTEMA"]),
     ("SOURIS", ["MOUSE", "MAUS", "MOUSE", "RATÓN"]),
     ("Go", ["GB", "GB", "GB", "GB"]),
+    // MSI Afterburner
+    ("FPS MIN", ["FPS MIN", "FPS MIN", "FPS MIN", "FPS MÍN"]),
+    ("FPS MOY", ["FPS AVG", "FPS MITTEL", "FPS MEDI", "FPS MEDIO"]),
+    ("FPS MAX", ["FPS MAX", "FPS MAX", "FPS MAX", "FPS MÁX"]),
+    ("Aucune mesure active", ["Nothing is monitored", "Keine Messung aktiv", "Nessuna misura attiva", "Ninguna medida activa"]),
+    (
+        "Afterburner non lancé",
+        ["Afterburner not running", "Afterburner läuft nicht", "Afterburner non avviato", "Afterburner no abierto"],
+    ),
+    ("Mesures illisibles", ["Cannot read the values", "Werte nicht lesbar", "Valori non leggibili", "Valores ilegibles"]),
+    ("Windows seulement", ["Windows only", "Nur unter Windows", "Solo Windows", "Solo en Windows"]),
 ];
 
 /// `fr` in `lang` (`fr` itself when French or missing from the table).

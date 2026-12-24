@@ -227,6 +227,8 @@ const Device = {
       `<button data-target="right" title="${t("Le stick du G13 pilote le joystick droit de la manette (caméra)")}">${t("DROIT")}</button>`);
     add("dz-ctl", null, CARD.x + 10, 696, CARD.w - 20, 70,
       `<div class="dz-val">${t("ZONE MORTE :")} <b id="dz-val">35 %</b></div><input type="range" id="deadzone" min="5" max="90" value="35">`);
+    add("dz-ctl speed-ctl", null, CARD.x + 10, 680, CARD.w - 20, 46,
+      `<div class="dz-val">${t("VITESSE :")} <b id="speed-val">100 %</b></div><input type="range" id="stick-speed" min="10" max="300" step="10" value="100">`);
   },
 
   /** Fit the 760×820 design space into the wrapper. */

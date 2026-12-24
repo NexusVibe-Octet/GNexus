@@ -297,6 +297,10 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 20px;
 .pad-ctl button.on { color: var(--accent); border-color: var(--accent); background: var(--accent-dim); }
 #device.gamepad .pad-ctl { display: flex; }
 #device.gamepad .dz-ctl { top: 726px !important; }
+/* mouse mode: pointer speed + dead zone below it */
+.speed-ctl { display: none; }
+#device.stick-mouse .speed-ctl { display: flex; }
+#device.stick-mouse .dz-ctl:not(.speed-ctl) { top: 734px !important; }
 #device.offline-mode .pad-ctl { opacity: 0; pointer-events: none; }
 .offline {
   position: absolute; left: 50%; top: 66%; transform: translate(-50%, -50%); z-index: 5; display: none;
@@ -764,7 +768,9 @@ html.overlay .modal { width: 92vw; }
 .applet-row .ghost.small { width: 32px; padding: 0; }
 .applet-row .ghost.small:disabled { opacity: .25; cursor: default; }
 .applet-tag { font-style: normal; font-size: 10px; letter-spacing: .08em; color: var(--accent); border: 1px solid var(--accent); border-radius: 4px; padding: 0 4px; margin-left: 6px; }
-.applet-err { display: block; font-size: 12px; color: var(--danger, #e5484d); margin-top: 2px; }
+.applet-err, .applet-note { display: block; font-size: 12px; margin-top: 2px; }
+.applet-err { color: var(--danger, #e5484d); }
+.applet-note { color: var(--muted); line-height: 1.35; }
 .about p { line-height: 1.55; }
 .about a { color: var(--accent); text-decoration: none; }
 .about a:hover { text-decoration: underline; }
