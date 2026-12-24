@@ -15,21 +15,27 @@
 //!
 //! LCD images (992 bytes, ~24 ms on the wire) are written by a second thread
 //! ("g13-lcd") through its own handle: written here, they would hold back the
-//! key reads for that long at every frame. Only the newest image is sent.
+//! key reads for that long at every frame. Only the newest image is sent. The
+//! backlight has its own too ("g13-light"): an effect sends a colour every
+//! 30 ms, 1.7 ms each.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use std::sync::Mutex;
 
-use g13_core::{BacklightReport, G13_PID, G13_VID, G13InputReport, G13LcdBuffer};
-use hidapi::{HidApi, HidDevice, HidError};
+use g13_core::{BacklightReport, G13_PID, G13InputReport, G13LcdBuffer, RgbColor};
+use hidapi::{HidDevice, HidError, HidResult};
 
 use super::tracker::InputTracker;
 use super::{DeviceCommand, DeviceEvent};
+use crate::usb;
+
+/// How long the engine gets to send its last commands on exit.
+const LAST_COMMANDS: Duration = Duration::from_millis(1000);
 
 /// How input reports are obtained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +72,14 @@ impl Default for HidConfig {
     }
 }
 
+/// A new handle on the G13.
+fn open_g13() -> HidResult<HidDevice> {
+    let list = usb::logitech_devices()?;
+    let info = list.iter().find(|d| d.product_id() == G13_PID);
+    let info = info.ok_or_else(|| HidError::HidApiError { message: "not plugged in".into() })?;
+    usb::open(info.path())
+}
+
 /// Why a session ended.
 enum SessionEnd {
     Shutdown,
@@ -99,31 +113,18 @@ impl HidWorker {
     }
 
     fn run(&mut self) {
-        let mut api = loop {
-            match HidApi::new() {
-                Ok(api) => break api,
-                Err(e) => {
-                    log::error!("hidapi init failed: {e}; retrying");
-                    if self.sleep_interruptible(self.cfg.reconnect_interval) {
-                        return;
-                    }
-                }
-            }
-        };
-
         let mut announced_missing = false;
         while !self.stopping() {
-            match api.open(G13_VID, G13_PID) {
+            match open_g13() {
                 Ok(dev) => {
                     announced_missing = false;
                     log::info!("G13 connected");
                     if self.events.send(DeviceEvent::Connected).is_err() {
                         return;
                     }
-                    // a second handle, for the LCD writer (without it, images are written inline)
-                    let lcd = api.open(G13_VID, G13_PID).ok().and_then(LcdWriter::spawn);
-                    let end = self.session(&dev, lcd.as_ref());
-                    drop(lcd);
+                    let writers = Writers::open();
+                    let end = self.session(&dev, &writers);
+                    drop(writers);
                     drop(dev);
 
                     // Never leave keys stuck down, whatever ended the session.
@@ -158,18 +159,16 @@ impl HidWorker {
             if self.sleep_interruptible(self.cfg.reconnect_interval) {
                 return;
             }
-            if let Err(e) = api.refresh_devices() {
-                log::debug!("hidapi refresh failed: {e}");
-            }
         }
     }
 
-    fn session(&mut self, dev: &HidDevice, lcd: Option<&LcdWriter>) -> SessionEnd {
+    fn session(&mut self, dev: &HidDevice, writers: &Writers) -> SessionEnd {
         let timeout_ms = self.cfg.io_interval.as_millis().clamp(1, i32::MAX as u128) as i32;
         let mut buf = [0u8; 64];
 
         loop {
             if self.stopping() {
+                self.last_commands(dev, writers);
                 return SessionEnd::Shutdown;
             }
 
@@ -204,17 +203,20 @@ impl HidWorker {
             // Execute pending commands between two reads.
             loop {
                 match self.commands.try_recv() {
-                    Ok(DeviceCommand::DrawLcd(fb)) if lcd.is_some() => lcd.unwrap().send(fb),
-                    Ok(cmd) => match execute(dev, &cmd) {
-                        Ok(()) => log::debug!("sent {:?}", CommandKind(&cmd)),
-                        // A failing feature report usually means the device is gone;
-                        // the next read will confirm and end the session.
-                        Err(e) => log::warn!("command {:?} failed: {e}", CommandKind(&cmd)),
-                    },
+                    Ok(cmd) => writers.run(dev, cmd),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return SessionEnd::EngineGone,
                 }
             }
+        }
+    }
+
+    /// On exit, the engine still leaves the G13 on the colour of its menu: carry its
+    /// commands out until it is gone (at most [`LAST_COMMANDS`]).
+    fn last_commands(&self, dev: &HidDevice, writers: &Writers) {
+        let end = Instant::now() + LAST_COMMANDS;
+        while let Ok(cmd) = self.commands.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            writers.run(dev, cmd);
         }
     }
 
@@ -234,50 +236,53 @@ impl HidWorker {
     }
 }
 
-/// Writes LCD images on its own thread and handle; the newest image wins.
-struct LcdWriter {
-    slot: Arc<Mutex<Option<Box<G13LcdBuffer>>>>,
+/// Writes to the G13 on its own thread and handle; the newest value wins.
+struct Writer<T> {
+    slot: Arc<Mutex<Option<T>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl LcdWriter {
-    fn spawn(dev: HidDevice) -> Option<Self> {
-        let slot: Arc<Mutex<Option<Box<G13LcdBuffer>>>> = Arc::new(Mutex::new(None));
+impl<T: Send + 'static> Writer<T> {
+    fn spawn(name: &str, dev: HidDevice, write: fn(&HidDevice, T) -> HidResult<()>) -> Option<Self> {
+        let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let (s, st) = (slot.clone(), stop.clone());
         let thread = thread::Builder::new()
-            .name("g13-lcd".into())
+            .name(name.into())
             .spawn(move || {
-                while !st.load(Ordering::Relaxed) {
-                    let frame = s.lock().unwrap().take();
-                    match frame {
-                        Some(fb) => {
+                loop {
+                    // read before the slot: what was sent just before the stop is still written
+                    let stopping = st.load(Ordering::Acquire);
+                    let next = s.lock().unwrap().take();
+                    match next {
+                        Some(v) => {
                             // an error means the G13 is gone: the read loop ends the session
-                            if let Err(e) = dev.write(fb.as_report()) {
-                                log::debug!("LCD write failed: {e}");
+                            if let Err(e) = write(&dev, v) {
+                                log::debug!("{} write failed: {e}", thread::current().name().unwrap_or_default());
                             }
                         }
+                        None if stopping => break,
                         None => thread::park_timeout(Duration::from_millis(200)),
                     }
                 }
             })
-            .map_err(|e| log::warn!("no LCD thread ({e}): images written inline"))
+            .map_err(|e| log::warn!("no {name} thread ({e}): written inline"))
             .ok()?;
         Some(Self { slot, stop, thread: Some(thread) })
     }
 
-    fn send(&self, fb: Box<G13LcdBuffer>) {
-        *self.slot.lock().unwrap() = Some(fb);
+    fn send(&self, v: T) {
+        *self.slot.lock().unwrap() = Some(v);
         if let Some(t) = &self.thread {
             t.thread().unpark();
         }
     }
 }
 
-impl Drop for LcdWriter {
+impl<T> Drop for Writer<T> {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             t.thread().unpark();
             let _ = t.join();
@@ -285,12 +290,43 @@ impl Drop for LcdWriter {
     }
 }
 
+/// The writers of a session (without them, the read loop writes).
+struct Writers {
+    lcd: Option<Writer<Box<G13LcdBuffer>>>,
+    light: Option<Writer<RgbColor>>,
+}
+
+impl Writers {
+    fn open() -> Self {
+        Self {
+            lcd: open_g13().ok().and_then(|d| Writer::spawn("g13-lcd", d, |d, fb: Box<G13LcdBuffer>| d.write(fb.as_report()).map(|_| ()))),
+            light: open_g13().ok().and_then(|d| Writer::spawn("g13-light", d, |d, c: RgbColor| set_backlight(d, c))),
+        }
+    }
+
+    /// Hand `cmd` to its writer, or carry it out here.
+    fn run(&self, dev: &HidDevice, cmd: DeviceCommand) {
+        match (cmd, self) {
+            (DeviceCommand::DrawLcd(fb), Self { lcd: Some(w), .. }) => w.send(fb),
+            (DeviceCommand::SetBacklight(c), Self { light: Some(w), .. }) => w.send(c),
+            (cmd, _) => match execute(dev, &cmd) {
+                Ok(()) => log::debug!("sent {:?}", CommandKind(&cmd)),
+                // A failing feature report usually means the device is gone;
+                // the next read will confirm and end the session.
+                Err(e) => log::warn!("command {:?} failed: {e}", CommandKind(&cmd)),
+            },
+        }
+    }
+}
+
+fn set_backlight(dev: &HidDevice, c: RgbColor) -> HidResult<()> {
+    dev.send_feature_report(BacklightReport::new(c).as_bytes())
+}
+
 fn execute(dev: &HidDevice, cmd: &DeviceCommand) -> Result<(), HidError> {
     match cmd {
         DeviceCommand::SetMKeyLeds(leds) => dev.send_feature_report(&leds.to_report()),
-        DeviceCommand::SetBacklight(color) => {
-            dev.send_feature_report(BacklightReport::new(*color).as_bytes())
-        }
+        DeviceCommand::SetBacklight(color) => set_backlight(dev, *color),
         DeviceCommand::DrawLcd(fb) => dev.write(fb.as_report()).map(|_| ()),
     }
 }

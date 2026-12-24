@@ -210,6 +210,10 @@ const MODIFIERS = ["LeftCtrl", "RightCtrl", "LeftShift", "RightShift", "LeftAlt"
 function actionLabel(a) {
   if (a == null) return "";
   if (isDance(a)) return (a.tap != null ? actionLabel(a.tap) : "·") + "⁺";
+  if (isCycle(a)) {
+    const all = a.cycle.map(actionLabel).join("›");
+    return a.cycle.length < 2 || [...all].length > 8 ? actionLabel(a.cycle[0]) + "⟳" : all;
+  }
   if (typeof a === "string") {
     const keys = a.split("+").map(canonicalKey);
     if (keys.length === 1) return KEY_LABELS[keys[0]] || keys[0];
@@ -254,9 +258,23 @@ function danceValue(d) {
   if (!keys.length) return null;
   return keys.length === 1 && keys[0] === "tap" ? out.tap : out;
 }
-/** "Tap D · Hold Ctrl" */
-function danceSummary(a) {
-  return DANCE_SLOTS.filter(([k]) => a[k] != null).map(([k, name]) => name + " " + actionLabel(a[k])).join(" · ");
+/** A key that sends the next action of a list at each press: { cycle: [action…] }. */
+const isCycle = (a) => a != null && typeof a === "object" && Array.isArray(a.cycle);
+/** The whole action in words: "Tap D · Hold Ctrl", "E → R → F". */
+function actionSummary(a) {
+  if (isDance(a)) return DANCE_SLOTS.filter(([k]) => a[k] != null).map(([k, name]) => name + " " + actionSummary(a[k])).join(" · ");
+  if (isCycle(a)) return a.cycle.map(actionLabel).join(" → ");
+  return actionLabel(a);
+}
+/** `a` with `f` applied to every plain action it holds (`f` → null: taken out); null when nothing is left. */
+function mapAction(a, f) {
+  if (a == null) return null;
+  if (isDance(a)) return danceValue(Object.fromEntries(DANCE_SLOTS.map(([k]) => [k, mapAction(a[k], f)])));
+  if (isCycle(a)) {
+    const cycle = a.cycle.map(f).filter((x) => x != null);
+    return cycle.length ? { cycle } : null;
+  }
+  return f(a);
 }
 
 /** Same action? (for highlighting the current one in the picker) */

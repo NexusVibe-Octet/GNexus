@@ -6,11 +6,12 @@ use std::collections::VecDeque;
 use std::ffi::CString;
 use std::time::{Duration, Instant};
 
-use hidapi::{HidApi, HidDevice};
+use hidapi::HidDevice;
 use logi_hidpp::features as f;
 use logi_hidpp::{DIRECT, Message, Request};
 
-const LOGITECH: u16 = 0x046D;
+use crate::usb;
+
 /// Normal reply timeout (a wireless mouse answers in a few ms).
 pub const TIMEOUT: Duration = Duration::from_millis(400);
 /// On battery, a mouse left still for a few seconds saves power: it answers everything, but
@@ -275,8 +276,8 @@ impl Spot {
     /// Open the spot for a ping. The receiver does not report a mouse waking up
     /// (no 0x41 notification: the LIGHTSPEED link stays up while it sleeps, measured),
     /// but a sleeping mouse does not answer and a woken one answers at once.
-    pub fn open(&self, api: &HidApi) -> Option<Link> {
-        let dev = api.open_path(&self.path).ok()?;
+    pub fn open(&self) -> Option<Link> {
+        let dev = usb::open(&self.path).ok()?;
         Some(Link::new(dev, self.index, PROBE_TIMEOUT))
     }
 }
@@ -289,9 +290,9 @@ impl Link {
 }
 
 /// The mouse at `spot`, if it is there and awake (without searching the other receivers).
-pub fn find_at(api: &HidApi, spot: &Spot) -> Option<Mouse> {
-    let info = api.device_list().find(|d| d.path() == spot.path.as_c_str())?;
-    let mut link = spot.open(api)?;
+pub fn find_at(spot: &Spot) -> Option<Mouse> {
+    let info = usb::logitech_devices().ok()?.into_iter().find(|d| d.path() == spot.path.as_c_str())?;
+    let mut link = spot.open()?;
     if !link.ping() {
         return None;
     }
@@ -304,18 +305,22 @@ pub fn find_at(api: &HidApi, spot: &Spot) -> Option<Mouse> {
 }
 
 /// Every HID++ 2.0 device with onboard profiles (gaming mice) currently reachable.
-pub fn find_mice(api: &HidApi) -> Vec<Mouse> {
-    find_mice_except(api, None)
+pub fn find_mice() -> Vec<Mouse> {
+    find_mice_except(None)
 }
 
 /// Like [`find_mice`], leaving out the collection `except` (its owner is using it).
-pub fn find_mice_except(api: &HidApi, except: Option<&CString>) -> Vec<Mouse> {
+pub fn find_mice_except(except: Option<&CString>) -> Vec<Mouse> {
     let mut out = Vec::new();
-    for info in api.device_list().filter(|d| d.vendor_id() == LOGITECH) {
+    let devices = usb::logitech_devices().unwrap_or_else(|e| {
+        log::debug!("mouse: device list: {e}");
+        Vec::new()
+    });
+    for info in devices {
         if info.usage_page() != 0xFF00 || info.usage() != 0x0002 || except.is_some_and(|p| p.as_c_str() == info.path()) {
             continue;
         }
-        let Ok(dev) = info.open_device(api) else { continue };
+        let Ok(dev) = usb::open(info.path()) else { continue };
         let mut link = Link::new(dev, DIRECT, PROBE_TIMEOUT);
         for index in [DIRECT, 1, 2, 3, 4, 5, 6] {
             link.index = index;

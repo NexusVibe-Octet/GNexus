@@ -79,7 +79,7 @@ fn main() {
         }
         return;
     }
-    let Some(mut h) = find_headsets(&api).into_iter().next() else {
+    let Some(mut h) = find_headsets().into_iter().next() else {
         eprintln!("aucun casque HID++ trouvé");
         std::process::exit(1);
     };

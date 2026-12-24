@@ -32,7 +32,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hidapi::HidApi;
 use logi_hidpp::features::{self as f, Battery, DpiChoice, OnboardInfo};
 use logi_hidpp::features::{per_led, rgb};
 use logi_hidpp::onboard::{Directory, Profile};
@@ -214,45 +213,19 @@ impl MouseWorker {
         self.shutdown.load(Ordering::Relaxed)
     }
 
-    /// Sleep up to `d`, waking up early on shutdown.
-    fn nap(&self, d: Duration) -> bool {
-        let end = Instant::now() + d;
-        while Instant::now() < end {
-            if self.stopping() {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        self.stopping()
-    }
-
     fn run(&mut self) {
-        let mut api = loop {
-            match HidApi::new() {
-                Ok(a) => break a,
-                Err(e) => {
-                    log::error!("mouse: hidapi init failed: {e}");
-                    if self.nap(DISCOVERY) {
-                        return;
-                    }
-                }
-            }
-        };
         let mut announced = false;
         // where the last mouse was (it is most likely asleep there) and the rounds since
         let mut last: Option<Spot> = None;
         let mut round = 0u32;
         while !self.stopping() {
-            if let Err(e) = api.refresh_devices() {
-                log::debug!("mouse: hidapi refresh failed: {e}");
-            }
             // A woken mouse is taken back at the next round. Searching every receiver
             // took ~2 s more per round (the other receivers and the headset dongle are
             // probed too): only one round in FULL_SEARCH does it once a mouse was seen.
             round += 1;
             let found = match &last {
-                Some(spot) if !round.is_multiple_of(FULL_SEARCH) => find_at(&api, spot),
-                _ => find_mice(&api).into_iter().next(),
+                Some(spot) if !round.is_multiple_of(FULL_SEARCH) => find_at(spot),
+                _ => find_mice().into_iter().next(),
             };
             match found {
                 Some(m) => {
@@ -799,7 +772,7 @@ impl Nap {
             let (tx, rx) = channel();
             let place = place.clone();
             let spawned = thread::Builder::new().name("mouse-search".into()).spawn(move || {
-                let found = HidApi::new().is_ok_and(|api| !find_mice_except(&api, Some(&place)).is_empty());
+                let found = !find_mice_except(Some(&place)).is_empty();
                 let _ = tx.send(found);
             });
             self.search = spawned.is_ok().then_some(rx);

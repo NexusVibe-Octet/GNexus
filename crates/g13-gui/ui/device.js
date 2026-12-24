@@ -35,6 +35,17 @@ function roundPoly(pts, r) {
   return d + "Z";
 }
 
+/** `text` on one line of `max` characters, or cut between words into two (shortened if needed). */
+function twoLines(text, max) {
+  const len = (s) => [...s].length;
+  const cut = (s) => (len(s) > max ? [...s].slice(0, max - 1).join("") + "…" : s);
+  if (len(text) <= max) return [text];
+  const words = text.split(/\s+/);
+  let first = words.shift();
+  while (words.length && len(first + " " + words[0]) <= max) first += " " + words.shift();
+  return words.length ? [cut(first), cut(words.join(" "))] : [cut(first)];
+}
+
 /** Annular sector (angles in degrees, 0 = right, 90 = down). */
 function sector(cx, cy, r0, r1, a0, a1) {
   const p = (r, a) => [f1(cx + r * Math.cos((a * Math.PI) / 180)), f1(cy + r * Math.sin((a * Math.PI) / 180))];
@@ -209,7 +220,8 @@ const Device = {
       `<button class="color-wheel" id="color-wheel" title="${t("Choisir la couleur")}"><i></i></button>
        <button class="chip-btn" id="color-btn">${t("COULEUR")}</button>
        <input type="range" id="bright" min="5" max="100" value="100">
-       <div class="bright-val"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M5 19l1.5-1.5M17.5 6.5 19 5"/></svg><span id="bright-val">100%</span></div>`);
+       <div class="bright-val"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M5 19l1.5-1.5M17.5 6.5 19 5"/></svg><span id="bright-val">100%</span></div>
+       <button class="light-btn" id="light-btn"></button>`);
     add("pad-ctl", null, CARD.x + 14, 682, CARD.w - 28, 30,
       `<button data-target="left" title="${t("Le stick du G13 pilote le joystick gauche de la manette (déplacement)")}">${t("GAUCHE")}</button>` +
       `<button data-target="right" title="${t("Le stick du G13 pilote le joystick droit de la manette (caméra)")}">${t("DROIT")}</button>`);
@@ -227,10 +239,13 @@ const Device = {
     return this.el.querySelector(`[data-key="${id}"]`);
   },
 
-  setLabels(labels) {
+  /** What the keys show: { id: { text, name, action } } — `name` given by the user (drawn
+   *  instead of `text`, on two lines if needed), `action` in full, for the tooltip. */
+  setLabels(keys) {
     for (const k of this.el.querySelectorAll(".key")) {
       const id = k.dataset.key;
-      const full = labels[id] || "";
+      const { text: short = "", name = "", action = "" } = keys[id] || {};
+      const full = name || short;
       let text = full;
       const l = k.querySelector(".klabel");
       const pad = k.classList.contains("pad");
@@ -239,8 +254,19 @@ const Device = {
       if ([...text].length > max) text = [...text].slice(0, max - 1).join("") + "…";
       let tip = k.querySelector("title");
       if (!tip) tip = k.insertBefore(document.createElementNS("http://www.w3.org/2000/svg", "title"), k.firstChild);
-      tip.textContent = full ? `${id} : ${full}` : id;
-      l.textContent = text || (pad ? k.dataset.arrow : "—");
+      tip.textContent = `${id}${name ? ` · ${name}` : ""}${action ? ` : ${action}` : ""}`;
+      const lines = name && max === 10 ? twoLines(name, max) : [text];
+      if (lines.length > 1) {
+        text = lines.reduce((a, b) => ([...b].length > [...a].length ? b : a));
+        l.replaceChildren(...lines.map((s, i) => {
+          const row = document.createElementNS("http://www.w3.org/2000/svg", "tspan");
+          row.setAttribute("x", l.getAttribute("x"));
+          row.setAttribute("dy", i ? 13 : -5);
+          row.textContent = s;
+          return row;
+        }));
+      } else l.textContent = text || (pad ? k.dataset.arrow : "—");
+      l.classList.toggle("two", lines.length > 1);
       k.classList.toggle("empty", !text);
       l.classList.toggle("long", text.length > 5 || (k.classList.contains("thumb") && text.length > 2));
       l.classList.toggle("xlong", text.length > 9);

@@ -9,6 +9,7 @@ use super::DeviceEvent;
 pub struct InputTracker {
     prev_keys: u64,
     prev_stick: Option<StickPosition>,
+    prev_light: Option<bool>,
     /// Minimum change (raw units, per axis) before a stick event is emitted;
     /// filters potentiometer noise.
     stick_hysteresis: u8,
@@ -16,7 +17,7 @@ pub struct InputTracker {
 
 impl InputTracker {
     pub fn new(stick_hysteresis: u8) -> Self {
-        Self { prev_keys: 0, prev_stick: None, stick_hysteresis }
+        Self { prev_keys: 0, prev_stick: None, prev_light: None, stick_hysteresis }
     }
 
     /// Bitmask of the keys currently considered held.
@@ -27,7 +28,7 @@ impl InputTracker {
     /// Feed one report; `emit` is called for every resulting event.
     ///
     /// Ordering guarantees within one report: all releases first, then all
-    /// presses (each group in bit order), then the stick event.
+    /// presses (each group in bit order), then the light button, then the stick event.
     pub fn update(&mut self, report: &G13InputReport, mut emit: impl FnMut(DeviceEvent)) {
         let now = report.key_mask();
         let changed = now ^ self.prev_keys;
@@ -35,6 +36,12 @@ impl InputTracker {
             Self::emit_edges(changed & self.prev_keys, false, &mut emit);
             Self::emit_edges(changed & now, true, &mut emit);
             self.prev_keys = now;
+        }
+
+        // only a change says something: the first report just tells where it stands
+        let light = report.backlight_on();
+        if self.prev_light.replace(light).is_some_and(|before| before != light) {
+            emit(DeviceEvent::LightButton { on: light });
         }
 
         let stick = report.stick();
@@ -58,6 +65,7 @@ impl InputTracker {
         Self::emit_edges(self.prev_keys, false, &mut emit);
         self.prev_keys = 0;
         self.prev_stick = None;
+        self.prev_light = None;
     }
 
     fn emit_edges(mut bits: u64, pressed: bool, emit: &mut impl FnMut(DeviceEvent)) {

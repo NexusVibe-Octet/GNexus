@@ -200,6 +200,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round
 #device .key .klabel { fill: var(--keytext); font-size: 19px; font-weight: 600; text-anchor: middle; dominant-baseline: middle; }
 #device .key .klabel.long { font-size: 13px; }
 #device .key .klabel.xlong { font-size: 10.5px; }
+#device .key .klabel.two { font-size: 11px; }
 #device .key.empty .klabel { fill: var(--line-dim); font-weight: 400; }
 #device .key .kx { stroke: var(--line-dim); stroke-width: 1.6; display: none; }
 #device .key.selected .kshape { stroke: var(--accent); fill: var(--accent-dim); filter: drop-shadow(0 0 8px var(--accent-glow)); }
@@ -269,6 +270,10 @@ body.key-dragging, body.key-dragging #device .key { cursor: grabbing; }
 .color-ctl input[type=range] { width: 150px; }
 .bright-val { display: flex; align-items: center; gap: 6px; font-size: 15px; }
 .bright-val svg { width: 15px; height: 15px; }
+.light-btn { border: 0; background: none; padding: 2px 8px; color: var(--muted); font-size: 11px; letter-spacing: .1em; cursor: pointer; white-space: nowrap; }
+.light-btn:hover { color: var(--text); }
+.light-btn.on { color: var(--accent); }
+html.overlay .light-btn { display: none; }
 
 input[type=range] { -webkit-appearance: none; appearance: none; height: 3px; background: var(--text); border-radius: 3px; outline: none; }
 input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 20px; border-radius: 50%;
@@ -317,7 +322,7 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 20px;
   box-shadow: 0 -20px 50px rgba(0, 0, 0, .5); padding: 16px 24px 18px;
 }
 /* tall enough for the full keyboard (5 rows) without a scrollbar */
-#picker { height: min(500px, 86vh); max-height: none; }
+#picker { height: min(504px, 86vh); max-height: none; }
 .sheet.tall { max-height: 74vh; height: 74vh; }
 .picker-main { display: flex; gap: 22px; flex: 1; min-height: 0; }
 .picker-right { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
@@ -335,6 +340,17 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 20px;
 .dance-slot .ds-clear { position: absolute; top: 2px; right: 5px; font-size: 13px; color: var(--muted); padding: 0 3px; }
 .dance-slot .ds-clear:hover { color: var(--danger, #e5484d); }
 .dance-hint { font-size: 12px; line-height: 1.4; margin: 0; }
+#cycle-toggle.on { border-color: var(--accent); color: var(--accent); background: var(--accent-dim); }
+.cycle-list { display: flex; flex-wrap: wrap; gap: 6px; overflow: auto; min-height: 0; align-content: flex-start; }
+.cycle-list:empty { display: none; }
+.cycle-step { display: flex; align-items: center; gap: 5px; height: 26px; padding: 0 3px 0 7px; border-radius: 7px; font-size: 13px; font-weight: 600;
+  border: 1.5px solid var(--line-dim); max-width: 100%; white-space: nowrap; overflow: hidden; }
+.cycle-step i { font-style: normal; font-size: 10px; font-weight: 400; color: var(--muted); }
+.cycle-step button { border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 4px; }
+.cycle-step button:hover { color: var(--danger, #e5484d); }
+.key-name { align-self: center; width: 230px; height: 32px; padding: 0 10px; border-radius: 9px; border: 1.5px solid var(--line-dim);
+  background: var(--bg); color: var(--text); font: 14px var(--font); outline: none; }
+.key-name:focus { border-color: var(--accent); }
 .sheet.open { transform: translate(-50%, 0); }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
 .target { display: flex; align-items: baseline; gap: 14px; }
@@ -680,6 +696,7 @@ body.mouse-mode .ms-pbar { display: flex; }
 .set-row { display: flex; align-items: center; gap: 14px; padding: 12px 0 4px; font-size: 15px; }
 .set-row span { flex: 1; }
 .set-row b { font-weight: 600; color: var(--accent); }
+.set-row input[type=range] { width: 180px; flex: none; }
 .set-row select { height: 34px; padding: 0 10px; border-radius: 9px; border: 1.5px solid var(--line-dim);
   background: var(--bg); color: var(--text); font: 14px var(--font); }
 

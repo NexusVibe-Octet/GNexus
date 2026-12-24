@@ -295,6 +295,20 @@ pub fn raise_priority() {
     windows::raise_priority();
 }
 
+/// Paths (lower case) of the HID interfaces present, without opening any device.
+/// `None`: this system does not say (or needs no such care).
+pub fn hid_interfaces() -> Option<Vec<String>> {
+    #[cfg(windows)]
+    {
+        windows::hid_interfaces()
+    }
+    // Linux: hidapi reads sysfs, no request reaches the devices
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Where the mouse cursor is, if the system tells (Windows; a Wayland compositor does not).
 pub fn cursor_position() -> Option<(i32, i32)> {
     #[cfg(windows)]

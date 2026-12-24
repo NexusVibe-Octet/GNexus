@@ -28,6 +28,8 @@ pub enum DeviceEvent {
     Key { key: G13Key, pressed: bool },
     /// The stick moved by more than the configured hysteresis.
     Stick(StickPosition),
+    /// The backlight was turned on / off with the G13's own button (its firmware does it).
+    LightButton { on: bool },
 }
 
 /// Engine → device.

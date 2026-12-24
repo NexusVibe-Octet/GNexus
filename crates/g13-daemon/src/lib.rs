@@ -11,6 +11,7 @@
 //! profiles ── TOML profiles, exe → profile rules, auto-switch, hot reload
 //! files    ── configuration files written in one step
 //! runtime  ── HID + engine threads packaged for g13d and the GUI
+//! usb      ── finds and opens the Logitech devices (and leaves the others alone)
 //! ```
 
 pub mod device;
@@ -24,3 +25,4 @@ pub mod platform;
 pub mod profiles;
 pub mod recording;
 pub mod runtime;
+pub mod usb;

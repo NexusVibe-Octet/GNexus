@@ -677,7 +677,12 @@ fn export_action(a: &ActionDto) -> Result<(String, String), String> {
         ActionDto::Wheel { .. } => Err("la molette n'a pas d'équivalent LGS connu".into()),
         ActionDto::Macro { name } => Err(format!("la macro « {name} » (séquence) n'est pas exportable vers LGS")),
         ActionDto::Pad { pad } => Err(format!("le bouton de manette « {pad} » n'est pas exportable vers LGS")),
-        // LGS has one action per key: the tap one
+        // LGS has one action per key: the first one of the list…
+        ActionDto::Cycle { cycle } => match cycle.first() {
+            Some(first) => export_action(first),
+            None => Err("cycle vide".into()),
+        },
+        // … or the tap one
         ActionDto::TapDance { tap: Some(tap), .. } => export_action(tap),
         ActionDto::TapDance { .. } => Err("touche multi-actions sans appui court : pas d'équivalent LGS".into()),
     }
@@ -715,6 +720,11 @@ pub fn export(dto: &FileDto) -> (String, Vec<String>) {
                         assigns,
                         "      <assignment contextid=\"{ctx}\" macroguid=\"{g}\" shiftstate=\"{shift}\" original=\"false\" backup=\"false\"/>"
                     );
+                    if let ActionDto::Cycle { cycle } = action
+                        && cycle.len() > 1
+                    {
+                        skipped.push(format!("{bank:?} {id} : seule la première touche du cycle est exportée (sur {})", cycle.len()));
+                    }
                     // only the tap action of a multi-action key reaches LGS: say what is lost
                     if let ActionDto::TapDance { hold, double_tap, tap_hold, .. } = action {
                         let lost: Vec<&str> = [(hold, "appui long"), (double_tap, "double appui"), (tap_hold, "appui court + long")]
@@ -732,6 +742,11 @@ pub fn export(dto: &FileDto) -> (String, Vec<String>) {
                 Err(why) => skipped.push(format!("{bank:?} {id} : {why}")),
             }
         }
+    }
+
+    let labels: usize = MBank::ALL.iter().map(|b| dto.banks.get(*b).labels.len()).sum();
+    if labels > 0 {
+        skipped.push(format!("noms donnés aux touches ({labels}) : LGS n'en a pas"));
     }
 
     // LGS links a profile to one program, by its path: no window title, no second rule

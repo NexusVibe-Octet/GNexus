@@ -19,6 +19,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 
 use crate::device::hid::{HidConfig, HidWorker, ReadMode};
+use crate::engine::backlight::LightConfig;
 use crate::engine::{Engine, UiEvent};
 use crate::lcd::LcdManager;
 use crate::headset::{HeadsetCommand, HeadsetWorker};
@@ -38,6 +39,8 @@ pub struct RuntimeOptions {
     pub auto_switch: bool,
     /// G-key that opens the GUI overlay instead of its binding.
     pub overlay_key: Option<g13_core::G13Key>,
+    /// Backlight effect, off when idle.
+    pub backlight: LightConfig,
     /// Also drive a Logitech HID++ mouse (G502 X PLUS…).
     pub mouse: bool,
     /// Also drive a Logitech HID++ headset (PRO X Wireless…).
@@ -46,7 +49,7 @@ pub struct RuntimeOptions {
 
 impl Default for RuntimeOptions {
     fn default() -> Self {
-        Self { dry_run: false, poll: false, profiles_dir: None, auto_switch: true, overlay_key: None, mouse: true, headset: true }
+        Self { dry_run: false, poll: false, profiles_dir: None, auto_switch: true, overlay_key: None, backlight: LightConfig::default(), mouse: true, headset: true }
     }
 }
 
@@ -61,6 +64,8 @@ pub enum Request {
     Preview(Option<String>),
     /// Change the G-key reserved for the overlay.
     SetOverlayKey(Option<g13_core::G13Key>),
+    /// Change the backlight effect and the delay before it goes off.
+    SetBacklight(LightConfig),
     /// "Test everywhere": force this profile in every application
     /// (`None` = automatic switching again).
     Pin(Option<String>),
@@ -126,6 +131,7 @@ impl Runtime {
         );
         let mut engine = Engine::new(injector.clone(), cmd_tx, profile);
         engine.set_overlay_key(opts.overlay_key);
+        engine.set_backlight(opts.backlight);
         let lcd_scripts = profiles_dir.as_deref().and_then(Path::parent).map(|d| d.join("applets"));
         let mut lcd = LcdManager::new(engine.subscribe(), lcd_scripts.clone());
         let lcd_lang = lcd.language();
@@ -179,6 +185,7 @@ impl Runtime {
                             Request::RescanProfiles => profiles.rescan(e),
                             Request::Preview(id) => profiles.set_preview(id),
                             Request::SetOverlayKey(k) => e.set_overlay_key(k),
+                            Request::SetBacklight(cfg) => e.set_backlight(cfg),
                             Request::Pin(id) => profiles.set_pinned(id),
                             Request::Emit(ev) => e.emit(ev),
                         }

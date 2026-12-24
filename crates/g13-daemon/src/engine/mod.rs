@@ -10,6 +10,7 @@
 //!   macros run on their own threads.
 
 pub mod action;
+pub mod backlight;
 pub mod bindings;
 pub mod demo;
 pub mod macros;
@@ -27,6 +28,7 @@ use crate::keycode::{KeyChord, MouseButton};
 use crate::platform::{InputInjector, PlatformResult};
 
 use action::{Action, MacroMode};
+use backlight::{Backlight, LightConfig};
 use bindings::{MBank, Profile, SLOTS, StickDir, StickMode};
 use macros::MacroHandle;
 use pad::{Pad, PadButton};
@@ -111,7 +113,10 @@ pub struct Engine {
     connected: bool,
     recording: bool,
     display_on: bool,
+    /// Colour of the menu in use.
     color: RgbColor,
+    /// Effects, off when idle.
+    light: Backlight,
     stick: Option<StickPosition>,
     /// Stick directions currently "pressed" (keys mode), by `StickDir::index`.
     stick_dirs: [bool; 4],
@@ -151,6 +156,7 @@ impl Engine {
             recording: false,
             display_on: true,
             color,
+            light: Backlight::new(std::time::Instant::now()),
             stick: None,
             stick_dirs: [false; 4],
             overlay_key: None,
@@ -170,6 +176,19 @@ impl Engine {
             self.slot_up(k.bit_index() as usize);
         }
         self.overlay_key = key.filter(|k| k.is_g_key());
+    }
+
+    /// Backlight effect and delay before it goes off (the same for every profile).
+    pub fn set_backlight(&mut self, cfg: LightConfig) {
+        self.light.configure(cfg, std::time::Instant::now());
+        self.push_color();
+    }
+
+    /// Light the G13 again if it went off (its colours are being edited in the GUI).
+    pub fn wake_backlight(&mut self) {
+        if self.light.wake(std::time::Instant::now()) {
+            self.push_device_state();
+        }
     }
 
     /// Receive [`UiEvent`]s (LCD manager, IPC server…).
@@ -234,6 +253,8 @@ impl Engine {
         match ev {
             DeviceEvent::Connected => {
                 self.connected = true;
+                self.light.wake(std::time::Instant::now());
+                self.light.set_lit(true);
                 self.push_device_state();
                 self.notify(UiEvent::Connected(true));
                 self.sync_pad();
@@ -246,10 +267,21 @@ impl Engine {
                 self.notify(UiEvent::Connected(false));
             }
             DeviceEvent::Key { key, pressed } => self.on_key(key, pressed),
+            DeviceEvent::LightButton { on } => {
+                log::debug!("backlight turned {} on the G13", if on { "on" } else { "off" });
+                self.light.set_lit(on);
+            }
             DeviceEvent::Stick(pos) => {
                 log::trace!("stick {pos:?}");
                 self.stick = Some(pos);
                 self.pad.observe(pos, std::time::Instant::now());
+                // in keys mode, the directions tell when the stick is used
+                if self.profile.stick.mode == StickMode::Gamepad {
+                    let (x, y) = pos.normalized();
+                    if x.hypot(y) > self.profile.stick.deadzone.max(0.2) {
+                        self.wake_backlight();
+                    }
+                }
                 self.update_stick_dirs();
                 self.push_pad();
             }
@@ -283,6 +315,7 @@ impl Engine {
                     log::debug!("{} {}", d.id(), if pressing { "pressed" } else { "released" });
                     self.notify(UiEvent::StickDir { dir: d, pressed: pressing });
                     if pressing {
+                        self.wake_backlight();
                         self.slot_down(d.slot());
                     } else {
                         self.slot_up(d.slot());
@@ -295,6 +328,12 @@ impl Engine {
     /// Periodic housekeeping.
     pub fn tick(&mut self) {
         self.dance_tick(std::time::Instant::now());
+        if self.connected
+            && self.display_on
+            && let Some(c) = self.light.tick(self.color, std::time::Instant::now())
+        {
+            self.send(DeviceCommand::SetBacklight(c));
+        }
         self.once.retain(|(_, h)| !h.is_finished());
         for slot in &mut self.toggled {
             if slot.as_ref().is_some_and(MacroHandle::is_finished) {
@@ -321,6 +360,11 @@ impl Engine {
         }
         macros.iter().for_each(MacroHandle::cancel);
         self.release_all();
+        // the G13 keeps the last colour it got: leave it on the menu's, not in mid-effect
+        if self.light.altered() {
+            self.light.configure(LightConfig::default(), std::time::Instant::now());
+            self.push_device_state();
+        }
         let end = std::time::Instant::now() + MACRO_STOP;
         for h in macros {
             if !h.wait(end.saturating_duration_since(std::time::Instant::now())) {
@@ -350,6 +394,9 @@ impl Engine {
     fn on_key(&mut self, key: G13Key, pressed: bool) {
         log::debug!("{} {}", key.id(), if pressed { "pressed" } else { "released" });
         self.notify(UiEvent::Key { key, pressed });
+        if pressed {
+            self.wake_backlight();
+        }
 
         if key == G13Key::StickClick {
             self.click_held = pressed;
@@ -472,6 +519,16 @@ impl Engine {
                 self.push_pad();
                 Held::Pad(b)
             }
+            Action::Cycle(c) => {
+                // a macro of the previous press still plays: this press is ignored, as it
+                // would be on a key of its own, and the list stays where it is
+                if matches!(c.peek(), Action::Macro(m) if m.mode == MacroMode::Once)
+                    && self.once.iter().any(|(s, h)| *s == slot && !h.is_finished())
+                {
+                    return Held::Idle;
+                }
+                self.start_action(slot, c.advance())
+            }
             // not nested (refused when the profile is read)
             Action::TapDance(_) => Held::Idle,
         }
@@ -479,6 +536,7 @@ impl Engine {
 
     /// A tap: the action pressed and released at once (a macro plays once).
     fn fire(&mut self, slot: usize, action: Action) {
+        let action = if let Action::Cycle(c) = &action { c.advance() } else { action };
         if let Action::Macro(mac) = action {
             if let Some(h) = self.start_macro(mac, false) {
                 self.once.push((slot, h));
@@ -642,7 +700,7 @@ impl Engine {
             if let Some(c) = self.profile.bank(bank).color {
                 self.color = c;
                 if self.display_on {
-                    self.send(DeviceCommand::SetBacklight(c));
+                    self.push_color();
                 }
             }
             self.notify(UiEvent::BankChanged(bank));
@@ -660,9 +718,13 @@ impl Engine {
         self.notify(UiEvent::RecordMode(self.recording));
     }
 
-    fn push_device_state(&self) {
+    fn push_device_state(&mut self) {
         self.send(DeviceCommand::SetMKeyLeds(self.bank.leds(self.recording)));
-        let c = if self.display_on { self.color } else { RgbColor::BLACK };
+        self.push_color();
+    }
+
+    fn push_color(&mut self) {
+        let c = if self.display_on { self.light.show(self.color, std::time::Instant::now()) } else { RgbColor::BLACK };
         self.send(DeviceCommand::SetBacklight(c));
     }
 

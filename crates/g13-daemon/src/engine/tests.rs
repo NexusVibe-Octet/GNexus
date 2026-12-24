@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use g13_core::{G13Key as K, RgbColor};
 
-use super::action::{Action, Macro, MacroMode, MacroStep};
+use super::action::{Action, Cycle, Macro, MacroMode, MacroStep, TapDance};
+use super::backlight::{Effect, LightConfig};
 use super::bindings::{BankBindings, Input, MBank, Profile, StickDir, StickMode};
 use super::{Engine, UiEvent};
 use crate::device::{DeviceCommand, DeviceEvent};
@@ -506,4 +507,180 @@ fn tap_dance_without_second_press_taps_on_release() {
     assert_eq!(r.inj.take(), vec![Injected::Key(C::F, true)]);
     r.engine.set_profile(dance_profile());
     assert_eq!(r.inj.take(), vec![Injected::Key(C::F, false)]);
+}
+
+// ---- cycle ---------------------------------------------------------------------
+
+fn cycle(keys: &[&str]) -> Action {
+    Action::Cycle(Arc::new(Cycle::new(keys.iter().map(|k| Action::key(k)).collect())))
+}
+
+fn key_tap(code: C) -> Vec<Injected> {
+    vec![Injected::Key(code, true), Injected::Key(code, false)]
+}
+
+#[test]
+fn cycle_sends_one_key_per_press_in_turn() {
+    let p = Profile {
+        banks: [
+            BankBindings::default().with(K::G1, cycle(&["E", "R", "F"])).with(K::G2, cycle(&["X", "Y"])),
+            BankBindings::default(),
+            BankBindings::default(),
+        ],
+        ..Profile::default()
+    };
+    let mut r = rig(p.clone());
+    for code in [C::E, C::R, C::F, C::E] {
+        press(&mut r.engine, K::G1);
+        // held as long as the G-key, nothing repeated meanwhile
+        for _ in 0..5 {
+            r.engine.tick();
+        }
+        assert_eq!(r.inj.take(), vec![Injected::Key(code, true)]);
+        release(&mut r.engine, K::G1);
+        assert_eq!(r.inj.take(), vec![Injected::Key(code, false)]);
+    }
+    // each key has its own place in its own list, kept over menus and profiles
+    press(&mut r.engine, K::G2);
+    release(&mut r.engine, K::G2);
+    assert_eq!(r.inj.take(), key_tap(C::X));
+    press(&mut r.engine, K::M2);
+    press(&mut r.engine, K::M1);
+    r.engine.set_profile(two_bank_profile());
+    r.engine.set_profile(p);
+    press(&mut r.engine, K::G1);
+    release(&mut r.engine, K::G1);
+    assert_eq!(r.inj.take(), key_tap(C::R));
+}
+
+#[test]
+fn cycle_key_held_over_a_profile_change_is_released() {
+    let mut r = rig(Profile {
+        banks: [BankBindings::default().with(K::G1, cycle(&["E", "R"])), BankBindings::default(), BankBindings::default()],
+        ..Profile::default()
+    });
+    press(&mut r.engine, K::G1);
+    r.engine.set_profile(two_bank_profile());
+    assert_eq!(r.inj.take(), key_tap(C::E), "never left down");
+    release(&mut r.engine, K::G1);
+    assert!(r.inj.take().is_empty());
+}
+
+#[test]
+fn cycle_as_the_tap_of_a_multi_action_key() {
+    let td = TapDance { tap: cycle(&["E", "R"]), hold: Action::key("LeftCtrl"), ..TapDance::default() };
+    let mut r = rig(Profile {
+        banks: [
+            BankBindings::default().with(K::G1, Action::TapDance(Arc::new(td))),
+            BankBindings::default(),
+            BankBindings::default(),
+        ],
+        ..Profile::default()
+    });
+    for code in [C::E, C::R, C::E] {
+        press(&mut r.engine, K::G1);
+        release(&mut r.engine, K::G1);
+        assert_eq!(r.inj.take(), key_tap(code));
+    }
+}
+
+#[test]
+fn cycle_waits_for_a_macro_of_its_own_still_playing() {
+    let mac = |name: &str, key: C, ms: u64| {
+        Action::Macro(Arc::new(Macro {
+            name: name.into(),
+            mode: MacroMode::Once,
+            steps: vec![MacroStep::KeyDown(key), MacroStep::Delay(Duration::from_millis(ms)), MacroStep::KeyUp(key)],
+        }))
+    };
+    let steps = vec![mac("one", C::A, 80), mac("two", C::B, 1)];
+    let mut r = rig(Profile {
+        banks: [
+            BankBindings::default().with(K::G1, Action::Cycle(Arc::new(Cycle::new(steps)))),
+            BankBindings::default(),
+            BankBindings::default(),
+        ],
+        ..Profile::default()
+    });
+    for _ in 0..2 {
+        press(&mut r.engine, K::G1);
+        release(&mut r.engine, K::G1);
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(r.inj.take(), key_tap(C::A), "the second press came too early: ignored");
+    r.engine.tick();
+    press(&mut r.engine, K::G1);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(r.inj.take(), key_tap(C::B), "and nothing was skipped");
+}
+
+#[test]
+fn cycle_with_a_gamepad_button_needs_the_gamepad() {
+    let c = Action::Cycle(Arc::new(Cycle::new(vec![Action::key("A"), Action::Pad(PadButton::A)])));
+    let p = Profile { banks: [BankBindings::default().with(K::G1, c), BankBindings::default(), BankBindings::default()], ..Profile::default() };
+    assert!(p.uses_pad());
+}
+
+// ---- backlight -----------------------------------------------------------------
+
+fn colors(dev: &Receiver<DeviceCommand>) -> Vec<RgbColor> {
+    dev.try_iter().filter_map(|c| if let DeviceCommand::SetBacklight(c) = c { Some(c) } else { None }).collect()
+}
+
+/// Tick like the engine loop does, for `ms` milliseconds.
+fn run_for(e: &mut Engine, ms: u64) {
+    let end = std::time::Instant::now() + Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        e.tick();
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_fixed_backlight_is_sent_only_when_it_changes() {
+    let mut r = rig(two_bank_profile());
+    r.engine.handle(DeviceEvent::Connected);
+    assert_eq!(colors(&r.dev), vec![RgbColor::RED]);
+    run_for(&mut r.engine, 60);
+    press(&mut r.engine, K::G1);
+    release(&mut r.engine, K::G1);
+    assert!(colors(&r.dev).is_empty());
+    press(&mut r.engine, K::M2);
+    assert_eq!(colors(&r.dev), vec![RgbColor::BLUE]);
+    r.engine.shutdown();
+    assert!(colors(&r.dev).is_empty(), "already the menu's colour");
+}
+
+#[test]
+fn an_effect_goes_on_over_menus_and_profiles_and_ends_on_the_menu_colour() {
+    let mut r = rig(two_bank_profile());
+    r.engine.handle(DeviceEvent::Connected);
+    r.engine.set_backlight(LightConfig { effect: Effect::Cycle, cycle_ms: 1_000, ..LightConfig::default() });
+    colors(&r.dev);
+    run_for(&mut r.engine, 200);
+    let seen = colors(&r.dev);
+    assert!((3..=8).contains(&seen.len()), "one colour every 30 ms or a little more: {seen:?}");
+    press(&mut r.engine, K::M2);
+    r.engine.set_profile(two_bank_profile());
+    run_for(&mut r.engine, 100);
+    let seen = colors(&r.dev);
+    assert!(seen.len() > 2 && !seen.contains(&RgbColor::BLUE), "the menu's colour never shows through: {seen:?}");
+    // the G13's light button: nothing is sent while it is off
+    r.engine.handle(DeviceEvent::LightButton { on: false });
+    run_for(&mut r.engine, 80);
+    assert!(colors(&r.dev).is_empty());
+    r.engine.handle(DeviceEvent::LightButton { on: true });
+    r.engine.shutdown();
+    assert_eq!(colors(&r.dev), vec![RgbColor::BLUE]);
+}
+
+#[test]
+fn nothing_is_sent_to_an_unplugged_g13() {
+    let mut r = rig(two_bank_profile());
+    r.engine.set_backlight(LightConfig { effect: Effect::Breathing, breathing_ms: 1_000, ..LightConfig::default() });
+    r.engine.handle(DeviceEvent::Connected);
+    r.engine.handle(DeviceEvent::Disconnected);
+    colors(&r.dev);
+    run_for(&mut r.engine, 80);
+    assert!(colors(&r.dev).is_empty());
 }

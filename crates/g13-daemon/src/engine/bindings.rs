@@ -243,10 +243,6 @@ impl Profile {
     /// a gamepad button bound anywhere)?
     pub fn uses_pad(&self) -> bool {
         self.stick.mode == StickMode::Gamepad
-            || self.banks.iter().any(|b| b.slots.iter().any(|a| match a {
-                Action::Pad(_) => true,
-                Action::TapDance(td) => [&td.tap, &td.hold, &td.double_tap, &td.tap_hold].iter().any(|x| matches!(x, Action::Pad(_))),
-                _ => false,
-            }))
+            || self.banks.iter().any(|b| b.slots.iter().any(Action::uses_pad))
     }
 }

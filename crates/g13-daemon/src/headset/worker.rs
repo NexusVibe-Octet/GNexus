@@ -9,7 +9,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hidapi::HidApi;
 use serde::Serialize;
 
 use super::{Equalizer, Headset, battery_percent, find_headsets, product_name};
@@ -130,21 +129,9 @@ impl HeadsetWorker {
     }
 
     fn run(&mut self) {
-        let mut api = loop {
-            match HidApi::new() {
-                Ok(a) => break a,
-                Err(e) => {
-                    log::error!("headset: hidapi init failed: {e}");
-                    if self.nap(DISCOVERY) {
-                        return;
-                    }
-                }
-            }
-        };
         let mut announced = false;
         while !self.stopping() {
-            let _ = api.refresh_devices();
-            match find_headsets(&api).into_iter().next() {
+            match find_headsets().into_iter().next() {
                 Some(h) => {
                     log::info!("headset dongle found ({:04X})", h.product_id);
                     announced = false;

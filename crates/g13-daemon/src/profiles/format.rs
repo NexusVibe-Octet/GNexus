@@ -22,7 +22,11 @@
 //! G3 = { wheel = -1 }         # notches per press; horizontal = true for tilt
 //! G4 = { macro = "spam" }     # see [macros]
 //! G5 = { pad = "A" }          # gamepad button: A B X Y LB RB LT RT Back Start LS RS Up Down Left Right
+//! G6 = { cycle = ["E", "R", "F"] }  # one action per press, in turn, then the first again
 //! STICK_UP = "W"              # stick directions: STICK_UP / _DOWN / _LEFT / _RIGHT
+//!
+//! [banks.M1.labels]           # name shown on the key instead of its action (optional)
+//! G1 = "Landing gear"
 //!
 //! [macros.spam]
 //! mode = "repeat_while_held"  # once / repeat_while_held / toggle
@@ -44,7 +48,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ProfileError;
 use super::rules::MatchRule;
-use crate::engine::action::{Action, Macro, MacroMode, MacroStep, TapDance};
+use crate::engine::action::{Action, Cycle, Macro, MacroMode, MacroStep, TapDance};
 use crate::engine::bindings::{Input, MBank, PadStick, Profile, StickConfig, StickMode};
 use crate::engine::pad::PadButton;
 use crate::keycode::{KeyChord, KeyCode, MouseButton};
@@ -114,6 +118,9 @@ impl BanksDto {
 pub struct BankDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// G-key id → name given by the user, shown by the GUI (not used by the engine).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub labels: IndexMap<String, String>,
     /// G-key id (`"G1"`…`"G25"`) → action.
     #[serde(flatten)]
     pub keys: IndexMap<String, ActionDto>,
@@ -137,6 +144,10 @@ pub enum ActionDto {
     },
     Pad {
         pad: String,
+    },
+    /// `{ cycle = ["E", "R"] }`: the next one at each press.
+    Cycle {
+        cycle: Vec<ActionDto>,
     },
     /// `{ tap = …, hold = …, double_tap = …, tap_hold = … }` (each optional).
     TapDance {
@@ -271,6 +282,11 @@ pub fn from_dto(dto: FileDto) -> Result<ProfileDoc, ProfileError> {
             let action = parse_action(a, &macros).map_err(|e| ProfileError(format!("{bank:?}.{id}: {e}")))?;
             dst.set_input(input, action);
         }
+        for id in src.labels.keys() {
+            if Input::from_id(id).and_then(Input::slot).is_none() {
+                return Err(ProfileError(format!("{bank:?}.labels: unknown key {id:?}")));
+            }
+        }
     }
 
     for r in &dto.rules {
@@ -293,6 +309,16 @@ fn parse_action(a: &ActionDto, macros: &IndexMap<String, Arc<Macro>>) -> Result<
             Action::Macro(macros.get(name).cloned().ok_or_else(|| format!("undefined macro {name:?}"))?)
         }
         ActionDto::Pad { pad } => Action::Pad(PadButton::parse(pad).ok_or_else(|| format!("invalid gamepad button {pad:?}"))?),
+        ActionDto::Cycle { cycle } => {
+            if cycle.is_empty() {
+                return Err("empty cycle".into());
+            }
+            let steps = cycle.iter().map(|a| match a {
+                ActionDto::Cycle { .. } | ActionDto::TapDance { .. } => Err("a cycle holds plain actions only".to_string()),
+                a => parse_action(a, macros),
+            });
+            Action::Cycle(Arc::new(Cycle::new(steps.collect::<Result<_, _>>()?)))
+        }
         ActionDto::TapDance { tap, hold, double_tap, tap_hold } => {
             let one = |a: &Option<Box<ActionDto>>| -> Result<Action, String> {
                 match a.as_deref() {
@@ -376,6 +402,10 @@ fn action_to_dto(action: &Action, seen: &mut IndexMap<String, Arc<Macro>>) -> Re
             ActionDto::Macro { name: m.name.clone() }
         }
         Action::Pad(b) => ActionDto::Pad { pad: b.id().into() },
+        Action::Cycle(c) => {
+            let steps = c.steps.iter().map(|a| action_to_dto(a, seen)).collect::<Result<Vec<_>, _>>()?;
+            ActionDto::Cycle { cycle: steps.into_iter().flatten().collect() }
+        }
         Action::TapDance(td) => {
             let mut one = |a: &Action| action_to_dto(a, seen).map(|d| d.map(Box::new));
             ActionDto::TapDance { tap: one(&td.tap)?, hold: one(&td.hold)?, double_tap: one(&td.double_tap)?, tap_hold: one(&td.tap_hold)? }
@@ -462,16 +492,21 @@ fn emit(dto: &FileDto) -> Result<String, ProfileError> {
         .map_err(err)?;
     for bank in MBank::ALL {
         let b = dto.banks.get(bank);
-        if b.color.is_none() && b.keys.is_empty() {
-            continue;
+        if b.color.is_some() || !b.keys.is_empty() {
+            out.push_str(&format!("\n[banks.{bank:?}]\n"));
         }
-        out.push_str(&format!("\n[banks.{bank:?}]\n"));
         if let Some(c) = &b.color {
             out.push_str(&format!("color = {}\n", toml::Value::String(c.clone())));
         }
         for (id, a) in &b.keys {
             let v = toml::Value::try_from(a).map_err(err)?;
             out.push_str(&format!("{id} = {v}\n"));
+        }
+        if !b.labels.is_empty() {
+            out.push_str(&format!("\n[banks.{bank:?}.labels]\n"));
+            for (id, name) in &b.labels {
+                out.push_str(&format!("{id} = {}\n", toml::Value::String(name.clone())));
+            }
         }
     }
     let tail = toml::to_string_pretty(&Tail { macros: &dto.macros }).map_err(err)?;
@@ -529,5 +564,72 @@ mod tap_dance_tests {
         assert!(back.contains("double_tap"), "{back}");
         assert_eq!(from_toml(&back).unwrap().profile, doc.profile);
         assert!(from_toml("name = \"T\"\n[banks.M1]\nG1 = { tap = { tap = \"A\" } }\n").is_err(), "no nesting");
+    }
+}
+
+#[cfg(test)]
+mod cycle_and_label_tests {
+    use super::*;
+    use g13_core::G13Key as K;
+
+    const TEXT: &str = r##"
+name = "T"
+[banks.M1]
+color = "#FF8000"
+G1 = { cycle = ["E", "Ctrl+R", { macro = "m" }] }
+G2 = { tap = { cycle = ["A", "B"] }, hold = "LeftCtrl" }
+[banks.M1.labels]
+G1 = "Armes \"lourdes\""
+STICK_UP = "Avancer"
+[banks.M2.labels]
+G5 = "Sans action"
+[macros.m]
+steps = ["down X", "up X"]
+"##;
+
+    #[test]
+    fn cycle_round_trip() {
+        let doc = from_toml(TEXT).unwrap();
+        let Action::Cycle(c) = doc.profile.bank(MBank::M1).get(K::G1) else { panic!("cycle expected") };
+        assert_eq!(c.steps.len(), 3);
+        let Action::TapDance(td) = doc.profile.bank(MBank::M1).get(K::G2) else { panic!("tap dance expected") };
+        assert!(matches!(td.tap, Action::Cycle(_)));
+        let back = to_toml(&doc).unwrap();
+        assert!(back.contains("\nG1 = { cycle = [\"E\", \"LeftCtrl+R\", { macro = \"m\" }] }\n"), "{back}");
+        assert_eq!(from_toml(&back).unwrap(), doc);
+    }
+
+    #[test]
+    fn labels_are_kept_in_the_file() {
+        let dto: FileDto = toml::from_str(TEXT).unwrap();
+        // the page edits the same model as JSON
+        let json = serde_json::to_string(&dto).unwrap();
+        assert!(json.contains(r#""labels":{"G5":"Sans action"}"#), "{json}");
+        let dto: FileDto = serde_json::from_str(&json).unwrap();
+        let text = dto_to_toml(&dto).unwrap();
+        let again: FileDto = toml::from_str(&text).unwrap();
+        assert_eq!(again.banks.m1.labels["G1"], "Armes \"lourdes\"");
+        assert_eq!(again.banks.m1.labels["STICK_UP"], "Avancer");
+        assert_eq!(again.banks.m2.labels["G5"], "Sans action", "{text}");
+        assert_eq!(again.banks.m1.keys.len(), 2);
+        from_dto(again).unwrap();
+        // a file without them does not change
+        let plain = "name = \"T\"\n\n[banks.M1]\nG1 = \"A\"\n";
+        assert_eq!(dto_to_toml(&toml::from_str(plain).unwrap()).unwrap(), plain);
+    }
+
+    #[test]
+    fn wrong_cycles_and_labels_are_refused() {
+        for (text, needle) in [
+            ("G1 = { cycle = [] }", "empty cycle"),
+            ("G1 = { cycle = [\"A\", { cycle = [\"B\"] }] }", "plain actions"),
+            ("G1 = { cycle = [{ tap = \"A\", hold = \"B\" }] }", "plain actions"),
+            ("G1 = { cycle = [\"Nope\"] }", "Nope"),
+            ("[banks.M1.labels]\nG99 = \"x\"", "G99"),
+            ("[banks.M1.labels]\nM1 = \"x\"", "M1"),
+        ] {
+            let err = from_toml(&format!("name = \"T\"\n[banks.M1]\n{text}\n")).expect_err(text).0;
+            assert!(err.contains(needle), "{text} → {err}");
+        }
     }
 }

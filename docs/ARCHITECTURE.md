@@ -48,6 +48,9 @@ crates/
     src/bin/hidpp_probe.rs    `hidpp-probe` : exploration HID++ en lecture seule + copie de la
                                 mémoire interne des souris
     src/bin/hidpp_lab.rs      `hidpp-lab` : essais d'écriture encadrés (profil d'essai, restore)
+    src/bin/g13_lab.rs        `g13-lab` : essais du rétroéclairage sur un vrai G13 (light, timing, effect)
+    src/usb.rs                recherche des appareils Logitech, partagée par les trois fils
+                                (voir « Recherche des appareils »)
     src/mouse/link.rs         HID++ sur hidapi : requête / réponse, lecture et écriture de secteurs
     src/runtime.rs            Runtime : threads HID + moteur (+ ProfileManager), flux UiEvent,
                                 requêtes (RescanProfiles) — partagé par g13d et G13 Studio
@@ -59,7 +62,8 @@ crates/
       hid.rs                  thread HID, lecture Interrupt|Poll, hotplug, exécution commandes
     src/engine/
       mod.rs                  Engine : dispatch, M1/M2/M3, MR, BD, L1–L4, UiEvent
-      action.rs               Action, Macro, MacroStep, MacroMode
+      action.rs               Action (dont Cycle), Macro, MacroStep, MacroMode
+      backlight.rs            effets du rétroéclairage, extinction après inactivité
       bindings.rs             MBank, BankBindings (25 touches), Profile
       macros.rs               lecteur de macros (thread par macro, annulation immédiate)
       demo.rs                 profil de démo (source de demo.toml, secours en mémoire)
@@ -139,8 +143,26 @@ Les noms de `KeyCode` sont des **positions physiques** (libellés US), comme les
 - rien de lent sur le fil du moteur : l'application au premier plan est demandée par un fil à part
   (`BackgroundWatcher`, « g13-focus », toutes les 100 ms) et le titre de fenêtre est lu par
   `InternalGetWindowText` (`GetWindowTextW` attendait le jeu, jusqu'à 285 ms) ;
-- les images LCD (~24 ms d'envoi) partent par un second handle sur un fil « g13-lcd » (la plus récente
-  seulement) : elles ne retardent plus la lecture des touches.
+- les images LCD (~24 ms d'envoi) et les couleurs du rétroéclairage (1,7 ms, une toutes les 30 ms pendant
+  un effet) partent chacune par leur propre handle, sur les fils « g13-lcd » et « g13-light » (`Writer`
+  dans `hid.rs` : seule la valeur la plus récente est envoyée) : la lecture des touches ne les attend pas.
+
+## Recherche des appareils (`usb.rs`)
+
+`HidApi::refresh_devices` interroge **tous** les périphériques HID de l'ordinateur (vraies requêtes USB
+pour lire leurs textes). Répété toutes les quelques secondes tant qu'une souris ou un casque manque, cela
+faisait redémarrer le cycle de couleurs du contrôleur RGB d'une carte mère (demande n° 8). Désormais :
+
+- `usb::logitech_devices()` ne décrit que les appareils Logitech (filtre 046D) ; il est commun aux fils
+  du G13, de la souris et du casque (un seul contexte hidapi, derrière un verrou). Chaque fil reste
+  l'unique propriétaire des handles qu'il ouvre ;
+- sous Windows, `platform::hid_interfaces()` (`CM_Get_Device_Interface_ListW`, aucun appareil ouvert)
+  donne la liste des interfaces HID : tant qu'elle n'a pas changé, la réponse précédente est rendue sans
+  rien ouvrir. Sous Linux elle rend `None` : on relit à chaque fois, avec le filtre ;
+- il reste une énumération complète par lancement, à la création du contexte (hidapi ne sait pas l'éviter).
+
+Mesuré sur le PC de développement (22 collections, dont 19 Logitech) : 260 ms pour l'énumération complète,
+107 ms avec le filtre, 0,2 ms quand rien n'a changé.
 
 ## G13 Studio (interface)
 
@@ -187,6 +209,11 @@ l'application refuse elle-même une deuxième instance (plugin single-instance).
   donc un profil reste le même quelle que soit la disposition affichée. Au démarrage, l'UI compare
   son catalogue à `key_names`. Un nom trop long pour sa touche (macro…) est coupé avec « … » ; le
   nom complet s'affiche au survol.
+- **Nom d'une touche** : champ « Nom affiché » du sélecteur d'action (touches G et directions du stick, par
+  menu). Il remplace l'action sur le dessin, sur deux lignes au besoin (`twoLines`) ; l'infobulle donne le
+  tout (`G4 · Train d'atterrissage : L`). Le nom suit sa touche au glisser-déposer et part avec la gomme.
+- **Effets du rétroéclairage** : bouton « EFFETS… » sous COULEUR (il porte le nom de l'effet actif) et
+  Paramètres › CLAVIER G13 ; commande `set_backlight`, voir « Rétroéclairage ».
 - **À propos** (Paramètres, 1.0.0) : nom, version (`app_version` = `tauri.conf.json`), présentation,
   bouton GitHub, bouton Ko-fi (image officielle copiée dans `ui/kofi.png` : rien n'est chargé depuis
   Ko-fi), crédit design (JaspMakes), mention « non affilié à Logitech ». Les liens passent par
@@ -282,7 +309,9 @@ Comportement de la version release :
 
 Comme LGS : **BD** (bouton rond à gauche des L) fait défiler les applets ; **L1–L4** sont les
 touches de l'applet affiché, libellées en bas de l'écran (`Applet::keys` / `on_key` → `LcdAction`).
-Le rétroéclairage reste piloté par le bouton lumière matériel du G13 (géré par son firmware).
+Le bouton lumière du G13 allume et éteint le rétroéclairage dans son firmware ; le moteur en est averti
+(octet 5, bit 7 du rapport → `DeviceEvent::LightButton`) et n'envoie plus les couleurs d'un effet quand il
+est éteint.
 
 | Applet (ordre BD par défaut, id) | Contenu | L1 · L2 · L3 · L4 |
 |---|---|---|
@@ -879,7 +908,8 @@ encore tenues ; le comportement précis par rapport à LGS doit être vérifié 
 Non converti, et listé dans un rapport plutôt que deviné : événements non reconnus ou mouvements de
 souris dans les séquences, boutons supplémentaires non identifiés, répétition d'autres types de
 commande, blocs de texte, scripts Lua du profil (même le modèle LGS par défaut), raccourcis dépendant
-de la disposition (`undo`, …) ; à l'export : molette, macros à étapes et boutons de manette.
+de la disposition (`undo`, …) ; à l'export : molette, macros à étapes, boutons de manette, noms des
+touches et suite d'un cycle (seule sa première touche est exportée).
 Les noms LGS des touches rares (pavé numérique, touches spéciales) suivent la nomenclature de l'API
 Lua de LGS : l'import accepte plusieurs variantes. Les structures de séquences ont été comparées
 aux exemples publics [Logitech-G13-Profiles](https://github.com/MarkJerde/Logitech-G13-Profiles) et
@@ -919,6 +949,10 @@ G3 = { wheel = -1 }             # crans par appui ; horizontal = true pour l'inc
 G4 = { macro = "spam" }         # défini dans [macros]
 G5 = { pad = "A" }              # bouton de manette virtuelle (voir « Mode manette »)
 G6 = { tap = "D", hold = "LeftCtrl", double_tap = { macro = "spam" }, tap_hold = "Escape" }
+G7 = { cycle = ["E", "R", "F"] } # un appui = l'action suivante, puis de nouveau la première
+
+[banks.M1.labels]               # noms affichés à la place des actions (facultatif)
+G1 = "Menu du jeu"
 
 [macros.spam]
 mode = "repeat_while_held"      # once / repeat_while_held / toggle
@@ -941,6 +975,16 @@ Dans l'interface, le sélecteur d'action d'une touche du G13 a à gauche une gri
 Tap-Hold : on choisit un mode, puis son action ; le × vide un mode. Une touche multi-états affiche son tap
 suivi de « ⁺ ».
 
+**Cycle** : `{ cycle = [action, …] }`, des actions ordinaires (ni tap dance ni cycle), au moins une ; permis
+dans un mode de tap dance. `Action::Cycle` garde sa position dans l'action elle-même (`Arc<Cycle>`) : elle
+survit aux changements de menu et de profil, et repart au début quand le fichier du profil est relu. L'action
+jouée est tenue et relâchée comme si elle était seule sur la touche ; tant qu'une macro « une fois » du cycle
+joue encore, un nouvel appui est ignoré et la position ne bouge pas. Dans le sélecteur, le bouton CYCLE
+ajoute chaque choix à la liste sans fermer la feuille.
+
+**Noms des touches** : `[banks.Mx.labels]`, seulement pour l'interface (vérifiés par `from_dto`, inconnus du
+moteur). Les versions jusqu'à la 1.3.2 refusent un profil qui contient un cycle ou des noms.
+
 Touches identifiées par `G13Key::id()` (`G1`…`G25`) ; M-keys, MR, BD et L1–L4 ne sont pas
 assignables. Les erreurs (touche ou accord inconnu, macro non définie, champ mal orthographié…)
 sont signalées avec leur emplacement ; un fichier invalide ne remplace jamais sa dernière version
@@ -958,6 +1002,21 @@ réappliqué ; s'il a disparu, on revient au profil par défaut. Toute bascule p
 
 Validé sur le G13 (2026-10-16) : passage vert/orange en entrant/sortant du Bloc-notes, G1 → F5
 propre au profil, ajout d'un fichier et changement de couleur pris en compte à chaud.
+
+## Rétroéclairage
+
+`engine/backlight.rs`, réglages `backlight` de `studio.json` (`LightConfig`), communs à tous les profils et
+menus (`RuntimeOptions.backlight`, `Request::SetBacklight`) :
+
+- **fixe** : la couleur du menu ; **cycle** : toutes les teintes (16,8 s par défaut, luminosité à part) ;
+  **respiration** : la couleur du menu s'estompe et revient (4 s ; jamais noire, sinon les LEDs M s'éteignent) ;
+- **extinction** après n minutes sans appui (0 = jamais). Une touche (M1 à M3 comprises), une direction
+  du stick ou une modification du profil actif rallume ; la touche fait aussi son action ;
+- `Engine::tick` calcule une couleur toutes les 30 ms et ne l'envoie que si elle a changé. À l'arrêt, la
+  couleur du menu est remise.
+
+Vérifié sur le G13 (`g13-lab effect`, qui relit la couleur par la feature 0x07) : respiration visible,
+extinction à 60,0 s pour un délai d'une minute, couleur du menu remise à l'arrêt.
 
 ## Validation Windows (phase 1, 2026-10-15)
 

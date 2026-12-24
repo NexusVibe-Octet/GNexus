@@ -85,6 +85,12 @@ impl G13InputReport {
         mask
     }
 
+    /// Is the backlight on, as set with the G13's own light button? (Byte 5 bit 7; a black
+    /// backlight colour does not change it: measured.)
+    pub fn backlight_on(&self) -> bool {
+        self.bytes[5] & 0x80 != 0
+    }
+
     /// Mask of the 34 bits that correspond to real keys.
     pub const KEY_MASK_VALID: u64 = (1u64 << G13Key::COUNT) - 1;
 

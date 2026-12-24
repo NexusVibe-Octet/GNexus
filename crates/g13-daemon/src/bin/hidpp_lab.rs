@@ -14,7 +14,6 @@
 use std::path::PathBuf;
 
 use g13_daemon::mouse::{Mouse, find_mice};
-use hidapi::HidApi;
 use logi_hidpp::features::{self as f, Battery, OnboardInfo};
 use logi_hidpp::onboard::{Directory, Led, Profile};
 
@@ -23,8 +22,7 @@ const TEST_COLOR: [u8; 3] = [0x19, 0xE3, 0xCF];
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("status");
-    let api = HidApi::new().unwrap_or_else(|e| fail(&format!("hidapi : {e}")));
-    let Some(mut m) = find_mice(&api).into_iter().next() else { fail("aucune souris HID++ avec mémoire interne trouvée") };
+    let Some(mut m) = find_mice().into_iter().next() else { fail("aucune souris HID++ avec mémoire interne trouvée") };
     // not G13 Studio's id: both may talk to the mouse at the same time
     m.link.sw_id = 0x0E;
     println!("{} ({:04X}, index 0x{:02X})", m.name, m.product_id, m.link.index);

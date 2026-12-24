@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use g13_daemon::engine::backlight::LightConfig;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +30,8 @@ pub struct Settings {
     /// LCD applets shown by the round button, in order (`g13_daemon::lcd::applet_ids`);
     /// empty = all of them in the default order.
     pub lcd_applets: Vec<String>,
+    /// G13 backlight: effect, off when idle (the same for every profile).
+    pub backlight: LightConfig,
 }
 
 impl Default for Settings {
@@ -43,6 +46,7 @@ impl Default for Settings {
             auto_backup: "weekly".into(),
             auto_backup_keep: 10,
             lcd_applets: Vec::new(),
+            backlight: LightConfig::default(),
         }
     }
 }
@@ -81,5 +85,16 @@ mod tests {
         assert_eq!(s.overlay_key.as_deref(), Some("G25"));
         let s = Settings::parse(r#"{ "overlay_key": null }"#);
         assert_eq!(s.overlay_key, None, "explicitly disabled stays disabled");
+    }
+
+    #[test]
+    fn backlight_settings_are_optional_one_by_one() {
+        use g13_daemon::engine::backlight::Effect;
+        assert_eq!(Settings::parse("{}").backlight, LightConfig::default());
+        let s = Settings::parse(r#"{ "backlight": { "effect": "breathing", "idle_minutes": 10 } }"#);
+        assert_eq!((s.backlight.effect, s.backlight.idle_minutes), (Effect::Breathing, 10));
+        assert_eq!(s.backlight.cycle_ms, LightConfig::default().cycle_ms);
+        let again = Settings::parse(&serde_json::to_string(&s).unwrap());
+        assert_eq!(again, s);
     }
 }

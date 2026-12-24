@@ -17,12 +17,11 @@ pub mod worker;
 
 pub use worker::{HeadsetCommand, HeadsetStatus, HeadsetWorker};
 
-use hidapi::HidApi;
 use serde::{Deserialize, Serialize};
 
 use crate::mouse::Link;
+use crate::usb;
 
-const LOGITECH: u16 = 0x046D;
 pub const ADC_MEASUREMENT: u16 = 0x1F20;
 pub const SIDETONE: u16 = 0x8300;
 pub const EQUALIZER: u16 = 0x8310;
@@ -155,13 +154,17 @@ impl Headset {
 }
 
 /// Every Logitech headset dongle with an HID++ collection (on or off).
-pub fn find_headsets(api: &HidApi) -> Vec<Headset> {
+pub fn find_headsets() -> Vec<Headset> {
     let mut out = Vec::new();
-    for info in api.device_list().filter(|d| d.vendor_id() == LOGITECH) {
+    let devices = usb::logitech_devices().unwrap_or_else(|e| {
+        log::debug!("headset: device list: {e}");
+        Vec::new()
+    });
+    for info in devices {
         if info.usage_page() != 0xFF43 || info.usage() != 0x0202 {
             continue;
         }
-        let Ok(dev) = info.open_device(api) else { continue };
+        let Ok(dev) = usb::open(info.path()) else { continue };
         let link = Link::new(dev, logi_hidpp::DIRECT, crate::mouse::link::TIMEOUT);
         let mut h = Headset { link, product_id: info.product_id(), adc: None, sidetone: None, eq: None };
         h.resolve();

@@ -10,7 +10,8 @@
           G10: "W", G11: "E", G12: "R", G13: "T", G14: "M", G15: "LeftShift", G16: "A", G17: "S", G18: "D", G19: "F",
           G20: "LeftCtrl", G21: "C", G22: "Space", G23: "V", G24: "LeftAlt", G25: { mouse: "Middle" },
           STICK_UP: "W", STICK_DOWN: "S", STICK_LEFT: "A" },
-        M2: { color: "#FFFFFF", G1: "LeftCtrl+C", G2: "LeftCtrl+V", G6: { macro: "Ctrl+S" }, G7: { wheel: 1 } },
+        M2: { color: "#FFFFFF", labels: { G1: "Copier", G4: "Train d'atterrissage", STICK_UP: "Avancer" }, G3: { cycle: ["E", "R", "F"] }, G4: "L", STICK_UP: "W",
+          G1: "LeftCtrl+C", G2: "LeftCtrl+V", G6: { macro: "Ctrl+S" }, G7: { wheel: 1 } },
         M3: { color: "#00FFFF", G2: { macro: "autoclick-toggle" } },
       },
       macros: {
@@ -22,7 +23,8 @@
   };
   const q = new URLSearchParams(location.search);
   let settings = { autostart: false, start_minimized: true, close_to_tray: true, overlay_key: "G25", profiles_dir: "C:\\Users\\…\\g13d\\config\\profiles",
-    language: q.get("lang"), keyboard_layout: q.get("kb") };
+    language: q.get("lang"), keyboard_layout: q.get("kb"),
+    backlight: { effect: q.get("light") || "fixed", cycle_ms: 16800, cycle_brightness: 255, breathing_ms: 4000, idle_minutes: 0 } };
   const listeners = [];
   const emit = (payload) => listeners.filter((l) => l.name === "g13").forEach((l) => l.cb({ payload }));
   let headset = q.has("nohs") ? { present: false, connected: false } : { present: true, connected: !q.has("hsoff"), name: "PRO X Wireless",
@@ -67,6 +69,7 @@
     delete_profile: ({ id }) => { delete profiles[id]; },
     get_settings: () => settings,
     set_lcd_applets: ({ ids }) => { settings.lcd_applets = ids; },
+    set_backlight: ({ backlight }) => { settings.backlight = backlight; console.log("[mock] backlight", JSON.stringify(backlight)); },
     lcd_applet_list: () => [["profile", "Profil"], ["profiles", "Profils"], ["media", "Média"], ["clock", "Horloge"], ["stopwatch", "Chrono"], ["timer", "Minuteur"], ["system", "Système"]]
       .map(([id, title]) => ({ id, title, script: false, error: null }))
       .concat([{ id: "lua:counter", title: "Counter", script: true, error: null },

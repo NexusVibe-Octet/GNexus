@@ -340,14 +340,18 @@
   <section class="sheet" id="picker">
     <div class="sheet-head">
       <div class="target"><span class="target-key" id="picker-key">G1</span><span class="target-bank" id="picker-bank">BANQUE M1</span>
-        <span class="target-cur">actuel : <b id="picker-current">—</b></span></div>
+        <span class="target-cur">actuel : <b id="picker-current">—</b></span>
+        <input type="text" id="picker-name" class="key-name hidden" maxlength="40" spellcheck="false" placeholder="Nom affiché (facultatif)" title="Nom écrit sur la touche à la place de son action, par exemple « Train d'atterrissage ». L'action reste visible en survolant la touche."></div>
       <button class="icon-btn" data-close title="Fermer"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     </div>
     <div class="picker-main">
     <aside class="dance hidden" id="picker-dance">
       <span class="cap">MODES DE LA TOUCHE</span>
       <div class="dance-grid" id="dance-grid"></div>
-      <p class="muted dance-hint">Choisissez un mode, puis son action. Hold et Tap-Hold se déclenchent après 200 ms ; un Tap attend alors un éventuel second appui.</p>
+      <button class="ghost small" id="cycle-toggle" title="Une action différente à chaque appui : la suivante de la liste, puis de nouveau la première">CYCLE</button>
+      <div class="cycle-list hidden" id="cycle-list"></div>
+      <p class="muted dance-hint hidden" id="cycle-hint">Choisissez les touches dans l'ordre : chaque appui envoie la suivante, puis la liste recommence.</p>
+      <p class="muted dance-hint" id="dance-hint">Choisissez un mode, puis son action. Hold et Tap-Hold se déclenchent après 200 ms ; un Tap attend alors un éventuel second appui.</p>
     </aside>
     <div class="picker-right">
     <nav class="tabs" id="picker-tabs">
@@ -466,6 +470,35 @@
     <p class="muted small-print linux-only">Cette touche est réservée à l'overlay dans tous les profils. Sous KDE Plasma, l'overlay s'affiche par-dessus les jeux en mode fenêtré ou plein écran fenêtré ; ailleurs, il s'ouvre comme une fenêtre ordinaire.</p>
     <p class="muted small-print win-only">Cette touche est réservée à l'overlay dans tous les profils. L'overlay s'affiche par-dessus les jeux en mode fenêtré ou plein écran fenêtré ; en plein écran exclusif, Windows réduit le jeu le temps de la configuration.</p>
     <div class="set-dir">
+      <span class="cap">RÉTROÉCLAIRAGE</span>
+    </div>
+    <div class="set-row">
+      <span>Effet</span>
+      <select id="light-effect">
+        <option value="fixed">Couleur du menu (fixe)</option>
+        <option value="cycle">Cycle de couleurs</option>
+        <option value="breathing">Respiration</option>
+      </select>
+    </div>
+    <div class="set-row" data-light="cycle">
+      <span>Durée d'un cycle complet (secondes)</span>
+      <input type="number" id="light-cycle-s" min="1" max="600" step="0.1" class="num-input">
+    </div>
+    <div class="set-row" data-light="cycle">
+      <span>Luminosité du cycle de couleurs</span>
+      <b id="light-cycle-v">100 %</b>
+      <input type="range" id="light-cycle-b" min="5" max="100">
+    </div>
+    <div class="set-row" data-light="breathing">
+      <span>Durée d'une respiration (secondes)</span>
+      <input type="number" id="light-breath-s" min="1" max="600" step="0.1" class="num-input">
+    </div>
+    <div class="set-row">
+      <span>Extinction après inactivité (minutes, 0 = jamais)</span>
+      <input type="number" id="light-idle" min="0" max="1440" step="1" class="num-input">
+    </div>
+    <p class="muted small-print">Pour tous les profils et tous les menus. La respiration part de la couleur du menu affiché. Après l'extinction, le premier appui sur une touche du G13 rallume le rétroéclairage (et fait aussi son action).</p>
+    <div class="set-dir">
       <span class="cap">ÉCRAN LCD</span>
     </div>
     <p class="muted small-print">Les applets que le bouton rond fait défiler, dans cet ordre. Le minuteur s'affiche quand il arrive à zéro, même s'il est masqué.</p>
@@ -582,6 +615,7 @@
     <canvas id="cp-sv" width="372" height="150"></canvas>
     <input type="range" id="cp-hue" min="0" max="359" value="0">
     <div class="cp-row"><span class="cp-swatch" id="cp-swatch"></span><input type="text" id="cp-hex" maxlength="7" spellcheck="false"></div>
+    <p class="muted small-print hidden" id="cp-note">L'effet « Cycle de couleurs » est actif : cette couleur n'apparaît pas sur le G13.</p>
     <div class="row-end"><button class="ghost" id="cp-cancel">ANNULER</button><button class="primary" id="cp-ok">APPLIQUER</button></div>
   </section>
   <div class="toast" id="toast"></div>

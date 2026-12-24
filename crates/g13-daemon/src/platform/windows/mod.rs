@@ -20,6 +20,48 @@ pub fn raise_priority() {
     }
 }
 
+/// Paths (lower case) of the HID interfaces present, from the system's own list: no device
+/// is opened or sent anything. `None` if it cannot be read.
+pub fn hid_interfaces() -> Option<Vec<String>> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
+        CR_BUFFER_SMALL, CR_SUCCESS,
+    };
+    use windows_sys::core::GUID;
+    /// GUID_DEVINTERFACE_HID
+    const HID: GUID = GUID::from_u128(0x4d1e55b2_f16f_11cf_88cb_001111000030);
+    // the list may grow between the two calls
+    for _ in 0..4 {
+        let mut len = 0u32;
+        // SAFETY: valid out-pointer and GUID; no device filter.
+        let r = unsafe {
+            CM_Get_Device_Interface_List_SizeW(&mut len, &HID, std::ptr::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT)
+        };
+        if r != CR_SUCCESS {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        // SAFETY: the buffer holds `len` characters.
+        let r = unsafe {
+            CM_Get_Device_Interface_ListW(&HID, std::ptr::null(), buf.as_mut_ptr(), len, CM_GET_DEVICE_INTERFACE_LIST_PRESENT)
+        };
+        match r {
+            CR_SUCCESS => {
+                // NUL-terminated strings, one after the other
+                return Some(
+                    buf.split(|&c| c == 0)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| String::from_utf16_lossy(s).to_lowercase())
+                        .collect(),
+                );
+            }
+            CR_BUFFER_SMALL => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Position of the mouse cursor on the desktop.
 pub fn cursor_position() -> Option<(i32, i32)> {
     use windows_sys::Win32::Foundation::POINT;

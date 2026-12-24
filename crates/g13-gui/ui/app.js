@@ -28,6 +28,8 @@ const S = {
   base: {}, // bank → base colour (before brightness)
   game: null, // overlay: executable in the foreground when it was opened
   pinned: null, // profile pinned everywhere ("Tester partout")
+  cycle: false, // picker: the choices are added to a cycle
+  light: { effect: "fixed" }, // backlight settings (all profiles)
 };
 
 // ---- helpers --------------------------------------------------------------------
@@ -59,8 +61,19 @@ function bankObj(bank = S.bank) {
 function bankActions(bank = S.bank) {
   const b = bankObj(bank);
   const out = {};
-  for (const [k, v] of Object.entries(b)) if (k !== "color") out[k] = v;
+  for (const [k, v] of Object.entries(b)) if (k !== "color" && k !== "labels") out[k] = v;
   return out;
+}
+
+/** Name given to a key of the menu shown ("" = none: the key shows its action). */
+const keyName = (id) => bankObj().labels?.[id] || "";
+function setKeyName(id, name) {
+  const b = bankObj();
+  if (name) (b.labels ||= {})[id] = name;
+  else if (b.labels) {
+    delete b.labels[id];
+    if (!Object.keys(b.labels).length) delete b.labels;
+  }
 }
 
 // ---- saving -----------------------------------------------------------------------
@@ -270,9 +283,10 @@ function renderScope(cur) {
 
 function render() {
   if (!S.dto) return;
-  const labels = {};
-  for (const [k, v] of Object.entries(bankActions())) labels[k] = actionLabel(v);
-  Device.setLabels(labels);
+  const keys = {};
+  for (const [k, v] of Object.entries(bankActions())) keys[k] = { text: actionLabel(v), action: actionSummary(v) };
+  for (const [k, name] of Object.entries(bankObj().labels || {})) keys[k] = { ...keys[k], name };
+  Device.setLabels(keys);
   Device.setBank(S.bank);
   for (const b of $$(".bank[data-bank]")) b.classList.toggle("on", b.dataset.bank === S.bank);
   $("#bank-label-text").textContent = t("MENU {bank}", { bank: S.bank });
@@ -407,17 +421,25 @@ function openPicker(id) {
       render();
       save(`${id} → ${action == null ? t("aucune action") : actionLabel(action)}`);
     },
+    getName: () => keyName(id),
+    setName: (name) => {
+      setKeyName(id, name);
+      render();
+      save();
+    },
   });
   Device.setSelected(id);
 }
 
-/** Key dragged onto another: its action replaces the target's and it becomes blank. */
+/** Key dragged onto another: its action (and name) replaces the target's and it becomes blank. */
 function moveKey(from, to) {
   if (!S.dto || from === to) return;
   const b = bankObj();
   if (b[from] == null) { toast(t("{key} n'a aucune action à déplacer", { key: from }), true); return; }
   b[to] = b[from];
   delete b[from];
+  setKeyName(to, keyName(from));
+  setKeyName(from, "");
   render();
   save(t("{from} déplacé sur {to}", { from, to }));
 }
@@ -442,7 +464,10 @@ function openPickerFor(target) {
     S.dance = isDance(cur) ? structuredClone(cur) : { tap: cur ?? null };
     S.danceSlot = "tap";
     S.danceTouched = false;
+    S.cycle = isCycle(S.dance.tap);
   }
+  $("#picker-name").classList.toggle("hidden", !target.setName);
+  $("#picker-name").value = target.getName?.() || "";
   $("#picker").classList.toggle("with-dance", !!target.dance);
   $("#picker-dance").classList.toggle("hidden", !target.dance);
   renderPicker();
@@ -454,7 +479,7 @@ function renderPicker() {
   const whole = S.pick?.get();
   // with the modes panel, the highlighted action is the selected mode's
   const cur = dance ? S.dance[S.danceSlot] : whole;
-  $("#picker-current").textContent = whole == null ? t("aucune") : isDance(whole) ? danceSummary(whole) : actionLabel(whole);
+  $("#picker-current").textContent = whole == null ? t("aucune") : actionSummary(whole);
   if (dance) {
     $("#dance-grid").innerHTML = DANCE_SLOTS.map(([k, name, title]) => {
       const a = S.dance[k];
@@ -463,12 +488,18 @@ function renderPicker() {
         <span class="ds-act${a == null ? " empty" : ""}">${a == null ? "×" : esc(actionLabel(a))}</span>
         ${a != null ? `<span class="ds-clear" data-clear="${k}" title="${esc(t("Vider ce mode"))}">×</span>` : ""}</button>`;
     }).join("");
+    $("#cycle-toggle").classList.toggle("on", S.cycle);
+    $("#cycle-list").classList.toggle("hidden", !S.cycle);
+    $("#cycle-hint").classList.toggle("hidden", !S.cycle);
+    $("#dance-hint").classList.toggle("hidden", S.cycle);
+    $("#cycle-list").innerHTML = (isCycle(cur) ? cur.cycle : []).map((a, i) =>
+      `<span class="cycle-step"><i>${i + 1}</i>${esc(actionLabel(a))}<button data-step="${i}" title="${esc(t("Retirer du cycle"))}">×</button></span>`).join("");
   }
   $$("#picker-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === S.pickerTab));
   $("#mods").classList.toggle("hidden", !["keyboard", "basic"].includes(S.pickerTab));
   $$("#mods button").forEach((b) => b.classList.toggle("on", S.mods.has(b.dataset.mod)));
   const body = $("#picker-body");
-  const isCur = (a) => (sameAction(cur, a) ? " cur" : "");
+  const isCur = (a) => ((isCycle(cur) ? cur.cycle.some((s) => sameAction(s, a)) : sameAction(cur, a)) ? " cur" : "");
 
   if (S.pickerTab === "keyboard") {
     body.innerHTML = KEYBOARD_ROWS.map((row) => `<div class="kb-row">${row.map(([code, main, sub, u = 1]) => {
@@ -514,7 +545,13 @@ function renderPicker() {
 
 function assign(action) {
   const target = S.pick;
+  if (target?.dance && S.cycle && action != null) {
+    // added at the end of the list; the sheet stays open for the next one
+    setMode({ cycle: [...(S.dance[S.danceSlot]?.cycle || []), action] });
+    return;
+  }
   if (target?.dance) {
+    S.cycle = false;
     // fills the selected mode; a plain one-shot pick (Tap only) still closes the sheet
     S.dance[S.danceSlot] = action;
     const plain = S.danceSlot === "tap" && !S.danceTouched && DANCE_SLOTS.every(([k]) => k === "tap" || S.dance[k] == null);
@@ -527,6 +564,32 @@ function assign(action) {
   target?.set(action);
 }
 
+/** Give the mode being edited (Tap, Hold…) its action, and leave the picker open. */
+function setMode(action) {
+  S.dance[S.danceSlot] = action;
+  S.danceTouched = true;
+  S.mods.clear();
+  S.pick.set(danceValue(S.dance));
+  renderPicker();
+}
+
+// on: the current action becomes the first of the list; off: only the first one stays
+$("#cycle-toggle").addEventListener("click", () => {
+  if (!S.pick?.dance) return;
+  const cur = S.dance[S.danceSlot];
+  S.cycle = !S.cycle;
+  if (cur == null) renderPicker();
+  else setMode(S.cycle ? { cycle: [cur] } : cur.cycle[0]);
+});
+$("#cycle-list").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-step]");
+  if (!b) return;
+  const cycle = S.dance[S.danceSlot].cycle.filter((_, i) => i !== +b.dataset.step);
+  setMode(cycle.length ? { cycle } : null);
+});
+$("#picker-name").addEventListener("input", (e) => S.pick?.setName?.(e.target.value.trim()));
+$("#picker-name").addEventListener("keydown", (e) => { if (e.key === "Enter") closeSheets(); });
+
 $("#dance-grid").addEventListener("click", (e) => {
   const clear = e.target.closest("[data-clear]");
   const slot = clear?.dataset.clear || e.target.closest("[data-slot]")?.dataset.slot;
@@ -538,6 +601,7 @@ $("#dance-grid").addEventListener("click", (e) => {
     S.dance[slot] = null;
     S.pick.set(danceValue(S.dance));
   }
+  S.cycle = isCycle(S.dance[slot]);
   renderPicker();
 });
 
@@ -693,16 +757,11 @@ const G13Macros = new MacroEditor({
 });
 const renderMacros = () => G13Macros.render();
 
-/** Rewrite every bound action of the three banks (modes of multi-state keys included); null unbinds. */
+/** Rewrite every bound action of the three banks (modes and cycles included); null unbinds. */
 function mapMacroUses(f) {
   for (const b of ["M1", "M2", "M3"]) for (const [k, v] of Object.entries(bankActions(b))) {
     if (v == null) continue;
-    let nv;
-    if (isDance(v)) {
-      const d = {};
-      for (const [s] of DANCE_SLOTS) d[s] = v[s] != null ? f(v[s]) : null;
-      nv = danceValue(d);
-    } else nv = f(v);
+    const nv = mapAction(v, f);
     if (nv == null) delete bankObj(b)[k];
     else bankObj(b)[k] = nv;
   }
@@ -754,9 +813,9 @@ $$(".ms-import-btn").forEach((b) => b.addEventListener("click", async () => {
   } catch (e) { toast(t("Import impossible : {e}", { e }), true); }
 }));
 
-async function openSettings() {
+async function openSettings(tab) {
   const cls = document.body.classList;
-  showSettingsTab(cls.contains("mouse-mode") ? "mouse" : cls.contains("headset-mode") ? "headset" : "general");
+  showSettingsTab(typeof tab === "string" ? tab : cls.contains("mouse-mode") ? "mouse" : cls.contains("headset-mode") ? "headset" : "general");
   try {
     const s = await invoke("get_settings");
     $("#set-autostart").checked = s.autostart;
@@ -771,10 +830,53 @@ async function openSettings() {
     $("#set-backup-keep").value = s.auto_backup_keep || 10;
     showLastBackup(s.last_backup);
     fillApplets(s.lcd_applets);
+    S.light = s.backlight || S.light;
+    renderLight();
   } catch (e) { toast(String(e), true); }
   checkAccess();
   openSheet("#settings");
 }
+
+// ---- backlight effects ----
+
+const LIGHT_NAMES = { fixed: "EFFETS…", cycle: "CYCLE DE COULEURS", breathing: "RESPIRATION" };
+/** The backlight settings, and the effect in use under the colour controls. */
+function renderLight() {
+  const l = S.light;
+  $("#light-effect").value = l.effect;
+  $("#light-cycle-s").value = (l.cycle_ms ?? 16800) / 1000;
+  $("#light-breath-s").value = (l.breathing_ms ?? 4000) / 1000;
+  const pct = Math.round((l.cycle_brightness ?? 255) / 2.55);
+  $("#light-cycle-b").value = pct;
+  $("#light-cycle-v").textContent = pct + " %";
+  $("#light-idle").value = l.idle_minutes ?? 0;
+  $$("[data-light]").forEach((r) => r.classList.toggle("hidden", r.dataset.light !== l.effect));
+  $("#light-btn").textContent = t(LIGHT_NAMES[l.effect] || LIGHT_NAMES.fixed);
+  $("#light-btn").classList.toggle("on", l.effect !== "fixed");
+}
+async function writeLight() {
+  // an empty or odd number keeps the previous value
+  const num = (id, min, max, old) => {
+    const v = $(id).valueAsNumber;
+    return Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : old;
+  };
+  const l = S.light;
+  S.light = {
+    effect: $("#light-effect").value,
+    cycle_ms: Math.round(num("#light-cycle-s", 1, 600, (l.cycle_ms ?? 16800) / 1000) * 1000),
+    cycle_brightness: Math.round(+$("#light-cycle-b").value * 2.55),
+    breathing_ms: Math.round(num("#light-breath-s", 1, 600, (l.breathing_ms ?? 4000) / 1000) * 1000),
+    idle_minutes: Math.round(num("#light-idle", 0, 1440, l.idle_minutes ?? 0)),
+  };
+  renderLight();
+  try {
+    await invoke("set_backlight", { backlight: S.light });
+    toast(t("Paramètres enregistrés"));
+  } catch (e) { toast(String(e), true); }
+}
+for (const id of ["#light-effect", "#light-cycle-s", "#light-cycle-b", "#light-breath-s", "#light-idle"])
+  $(id).addEventListener("change", writeLight);
+$("#light-cycle-b").addEventListener("input", (e) => { $("#light-cycle-v").textContent = e.target.value + " %"; });
 
 async function writeSettings() {
   try {
@@ -1016,7 +1118,7 @@ $("#scope-app").addEventListener("click", () => openAdvanced("apps"));
 
 $("#btn-clear").addEventListener("click", () => {
   if (!S.dto) return;
-  $("#clear-text").textContent = t("Retire l'action de toutes les touches G et des directions du stick du profil « {name} ». Les couleurs, les macros, les applications associées et le mode du stick sont conservés.", { name: S.dto.name });
+  $("#clear-text").textContent = t("Retire l'action et le nom de toutes les touches G et des directions du stick du profil « {name} ». Les couleurs, les macros, les applications associées et le mode du stick sont conservés.", { name: S.dto.name });
   $("#clear-bank").textContent = t("MENU {bank} SEULEMENT", { bank: S.bank });
   openSheet("#clear");
 });
@@ -1024,7 +1126,7 @@ $("#btn-clear").addEventListener("click", () => {
 function clearBanks(banks) {
   for (const b of banks) {
     const obj = bankObj(b);
-    for (const k of Object.keys(obj)) if (k !== "color") delete obj[k];
+    for (const k of Object.keys(obj)) if (k !== "color") delete obj[k]; // names included
   }
   closeSheets();
   render();
@@ -1087,7 +1189,7 @@ $("#btn-export").addEventListener("click", async () => {
   } catch (e) { toast(t("Export impossible : {e}", { e }), true); }
 });
 
-$("#btn-settings").addEventListener("click", openSettings);
+$("#btn-settings").addEventListener("click", () => openSettings());
 $("#btn-advanced").addEventListener("click", () => openAdvanced());
 $("#offline-edit").addEventListener("click", () => { S.offlineEdit = true; renderOffline(); });
 $("#scrim").addEventListener("click", () => closeSheets());
@@ -1132,6 +1234,7 @@ function openColor(target) {
   openSheet("#colorpick");
   CP = { target, ...hex2hsv(target.initial || "#19E3CF") };
   $("#cp-bank").textContent = target.label || "";
+  $("#cp-note").classList.toggle("hidden", !(target.g13 && S.light.effect === "cycle"));
   $("#cp-presets").innerHTML = COLOR_PRESETS.map(([n, c]) =>
     `<button data-c="${c}" title="${t(n)}" style="--c:${c}"></button>`).join("");
   drawColor(false);
@@ -1173,6 +1276,7 @@ function openBankColor() {
   const cur = S.base[S.bank];
   const prev = { base: cur ? { ...cur } : null, color: bankObj().color ?? null };
   openColor({
+    g13: true,
     initial: cur?.rgb,
     label: t("MENU {bank}", { bank: S.bank }),
     preview: (hex) => {
@@ -1310,6 +1414,10 @@ async function boot() {
     onBank: (b) => { S.bank = b; render(); },
     onMove: moveKey,
   });
+  S.light = settings.backlight || S.light;
+  renderLight();
+  $("#light-btn").title = t("Effets de rétroéclairage : cycle de couleurs, respiration, extinction après inactivité");
+  $("#light-btn").addEventListener("click", () => openSettings("g13"));
   const fit = () => Device.fit($("#device-wrap"));
   new ResizeObserver(fit).observe($("#device-wrap"));
   fit();

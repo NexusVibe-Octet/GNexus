@@ -27,6 +27,7 @@ use g13_daemon::headset::{HeadsetCommand, HeadsetStatus};
 use g13_daemon::mouse::{Lighting, MouseCommand, MouseSettings, MouseStatus, SoftProfile};
 use g13_core::G13Key;
 use g13_daemon::profiles::FileDto;
+use g13_daemon::engine::backlight::LightConfig;
 use g13_daemon::runtime::{Request, Runtime, RuntimeOptions};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
@@ -483,6 +484,7 @@ struct SettingsView {
     last_backup: Option<String>,
     /// LCD applets shown, in order (never empty: the default is every applet).
     lcd_applets: Vec<String>,
+    backlight: LightConfig,
 }
 
 #[tauri::command]
@@ -501,6 +503,7 @@ fn get_settings(app: AppHandle, state: State<AppState>) -> SettingsView {
         auto_backup_keep: s.auto_backup_keep,
         last_backup: state.profiles_dir.as_deref().and_then(backup::last_auto),
         lcd_applets: lcd_applets(&s.lcd_applets, &known_applets(&state)),
+        backlight: s.backlight,
     }
 }
 
@@ -555,6 +558,16 @@ fn set_lcd_applets(state: State<AppState>, ids: Vec<String>) -> Result<(), Strin
     }
     let mut s = state.settings.lock().unwrap();
     s.lcd_applets = ids;
+    s.save(state.settings_path.as_deref())
+}
+
+/// Backlight effect and delay before it goes off, applied at once.
+#[tauri::command]
+fn set_backlight(state: State<AppState>, backlight: LightConfig) -> Result<(), String> {
+    let backlight = backlight.checked();
+    state.request(Request::SetBacklight(backlight));
+    let mut s = state.settings.lock().unwrap();
+    s.backlight = backlight;
     s.save(state.settings_path.as_deref())
 }
 
@@ -662,9 +675,10 @@ fn tray_menu(app: &AppHandle, lang: &str) -> tauri::Result<Menu<tauri::Wry>> {
 
 // ---- whole configuration: export / import / reset ----------------------------------
 
-/// Apply restored preferences: file, overlay key, autostart.
+/// Apply restored preferences: file, overlay key, backlight, autostart.
 fn apply_settings(app: &AppHandle, state: &AppState, settings: Settings, autostart: Option<bool>) -> Result<(), String> {
     state.request(Request::SetOverlayKey(parse_overlay_key(settings.overlay_key.as_deref())));
+    state.request(Request::SetBacklight(settings.backlight));
     if let Some(rt) = state.runtime.lock().unwrap().as_ref() {
         rt.set_lcd_applets(settings.lcd_applets.clone());
     }
@@ -1410,6 +1424,7 @@ fn main() {
         dry_run: has("--dry-run"),
         poll: has("--poll"),
         overlay_key: parse_overlay_key(settings.overlay_key.as_deref()),
+        backlight: settings.backlight,
         ..RuntimeOptions::default()
     };
 
@@ -1519,6 +1534,7 @@ fn main() {
             revert_mouse,
             set_language,
             set_lcd_applets,
+            set_backlight,
             lcd_applet_list,
             reload_lcd_applets,
             open_applets_dir,

@@ -196,6 +196,8 @@ impl ProfileManager {
             log::info!("profile '{}' reloaded", self.active);
             let id = std::mem::take(&mut self.active);
             self.activate(&id, engine);
+            // being edited: show its colour even if the backlight had gone off
+            engine.wake_backlight();
         }
     }
 

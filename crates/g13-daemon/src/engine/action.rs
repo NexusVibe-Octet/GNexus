@@ -1,6 +1,7 @@
 //! What a G-key can do.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::pad::PadButton;
@@ -24,6 +25,45 @@ pub enum Action {
     Pad(PadButton),
     /// Up to four actions on one key: tap, hold, double tap, tap then hold.
     TapDance(Arc<TapDance>),
+    /// Several actions in turn, one per press.
+    Cycle(Arc<Cycle>),
+}
+
+/// A key that does the next action of a list at each press, then the first one again.
+/// The place in the list belongs to the key: changing menu or going to another
+/// application and back does not lose it; editing the profile starts over.
+#[derive(Debug, Default)]
+pub struct Cycle {
+    /// Plain actions (neither tap dance nor cycle); never empty.
+    pub steps: Vec<Action>,
+    next: AtomicUsize,
+}
+
+impl Cycle {
+    pub fn new(steps: Vec<Action>) -> Self {
+        Self { steps, next: AtomicUsize::new(0) }
+    }
+
+    /// What the next press does.
+    pub fn peek(&self) -> &Action {
+        static NONE: Action = Action::None;
+        self.steps.get(self.next.load(Ordering::Relaxed)).unwrap_or(&NONE)
+    }
+
+    /// What this press does; the next one gets the following action.
+    pub fn advance(&self) -> Action {
+        let action = self.peek().clone();
+        let next = self.next.load(Ordering::Relaxed) + 1;
+        self.next.store(if next < self.steps.len() { next } else { 0 }, Ordering::Relaxed);
+        action
+    }
+}
+
+impl PartialEq for Cycle {
+    /// The same list, wherever each one stands.
+    fn eq(&self, other: &Self) -> bool {
+        self.steps == other.steps
+    }
 }
 
 /// The four actions of a "tap dance" key. An action left at `None` falls back
@@ -59,6 +99,16 @@ impl TapDance {
 impl Action {
     pub fn key(chord: &str) -> Self {
         Self::Key(KeyChord::parse(chord).unwrap_or_else(|| panic!("invalid chord {chord:?}")))
+    }
+
+    /// Does it press a button of the virtual gamepad?
+    pub fn uses_pad(&self) -> bool {
+        match self {
+            Self::Pad(_) => true,
+            Self::TapDance(td) => [&td.tap, &td.hold, &td.double_tap, &td.tap_hold].iter().any(|a| a.uses_pad()),
+            Self::Cycle(c) => c.steps.iter().any(Self::uses_pad),
+            _ => false,
+        }
     }
 }
 

@@ -37,8 +37,10 @@ Il tourne dans la zone de notification, sans logiciel Logitech, et fonctionne sa
 ## Fonctionnalités
 
 **G13**
-- Toutes les touches réaffectables : touches et raccourcis, boutons et molette de souris, macros, touches multi-états (appui court / long / double)
+- Toutes les touches réaffectables : touches et raccourcis, boutons et molette de souris, macros, touches multi-états (appui court / long / double), cycle (une action différente à chaque appui)
+- Un nom de votre choix sur chaque touche
 - Trois banques (M1 à M3) avec leur couleur de rétroéclairage, profils par application (changés automatiquement selon le jeu au premier plan)
+- Effets de rétroéclairage : cycle de couleurs, respiration, extinction après inactivité
 - Macros : éditeur, bibliothèque, enregistrement avec la touche RECORD (MR)
 - Stick en quatre touches, ou joystick analogique d'une manette Xbox 360 virtuelle
 - Applets de l'écran LCD : horloge, chronomètre, minuteur, moniteur système, lecture en cours (commandes média), choix du profil ; choix et ordre des applets, et **vos propres applets en Lua** ([guide, en anglais](docs/APPLETS.md))
