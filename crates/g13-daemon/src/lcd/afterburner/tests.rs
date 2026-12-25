@@ -53,13 +53,42 @@ fn ticked(places: &[usize]) -> Vec<Reading> {
 }
 
 fn lines(all: &[Reading], lang: Lang) -> Vec<String> {
-    rows(all, lang).iter().map(|r| format!("{}|{}", r.label, r.text())).collect()
+    texts(&rows(&chosen(all), FAR - MARGIN, lang))
+}
+
+fn texts(rows: &[Row]) -> Vec<String> {
+    rows.iter().map(|r| format!("{}|{}", r.label, r.text())).collect()
 }
 
 fn draw(a: &mut Afterburner, readings: PlatformResult<Option<Vec<Reading>>>) -> G13LcdBuffer {
+    draw_at(a, readings, Instant::now())
+}
+
+fn draw_at(a: &mut Afterburner, readings: PlatformResult<Option<Vec<Reading>>>, mono: Instant) -> G13LcdBuffer {
     let mut lcd = G13LcdBuffer::new();
-    a.render(&mut lcd, &LcdContext { readings: Arc::new(readings), ..test_context() });
+    a.render(&mut lcd, &LcdContext { readings: Arc::new(readings), mono, ..test_context() });
     lcd
+}
+
+/// The sample while the game shows `fps` images per second.
+fn playing(fps: Option<f32>) -> PlatformResult<Option<Vec<Reading>>> {
+    let mut all = sample();
+    all.iter_mut().filter(|r| r.source == Some(FPS)).for_each(|r| r.value = fps);
+    Ok(Some(all))
+}
+
+/// Lit pixels between these columns and rows (included).
+fn lit(lcd: &G13LcdBuffer, x: (usize, usize), y: (usize, usize)) -> usize {
+    (y.0..=y.1).map(|y| (x.0..=x.1).filter(|&x| lcd.get_pixel(x, y)).count()).sum()
+}
+
+fn separated(lcd: &G13LcdBuffer) -> bool {
+    lit(lcd, (SEPARATOR, SEPARATOR), (0, LCD_HEIGHT - 1)) == LCD_HEIGHT && lit(lcd, (BESIDE, SEPARATOR - 1), (0, LCD_HEIGHT - 1)) == 0
+}
+
+/// Last lit column.
+fn end(lcd: &G13LcdBuffer) -> usize {
+    (0..LCD_WIDTH).rev().find(|&x| lit(lcd, (x, x), (10, LCD_HEIGHT - 1)) > 0).unwrap()
 }
 
 #[test]
@@ -117,7 +146,7 @@ fn pages_when_there_are_many_lines() {
     draw(&mut a, Ok(Some(sample())));
     assert_eq!(a.keys(), [""; 4], "five lines fit without keys");
     let all = ticked(&(0..16).collect::<Vec<_>>());
-    let n = rows(&all, Lang::Fr).len();
+    let n = lines(&all, Lang::Fr).len();
     assert!(n > 2 * PAGE, "{n}");
     let first = draw(&mut a, Ok(Some(all.clone())));
     assert_eq!(a.keys(), ["HAUT", "BAS", "", ""]);
@@ -149,4 +178,116 @@ fn says_why_there_is_nothing() {
             assert!(text_width(text) <= LCD_WIDTH, "« {text} » is too long");
         }
     }
+}
+
+#[test]
+fn the_frame_rate_has_its_own_place() {
+    let all = sample();
+    let at_its_side = |all: &[Reading], lang| beside(&chosen(all), lang).map(|r| texts(&r));
+    assert_eq!(at_its_side(&all, Lang::Fr).unwrap(), ["GPU| 39°C   1%", "CPU| 38°C   2%", "FPS MIN|97", "FPS MOY|131"]);
+    for lang in ["fr", "en", "de", "it", "es"].map(|c| Lang::from_code(c).unwrap()) {
+        assert_eq!(at_its_side(&all, lang).unwrap().len(), 4);
+    }
+    let lcd = draw(&mut Afterburner::default(), playing(Some(144.0)));
+    assert!(separated(&lcd));
+    // hundreds in large, thousands (a menu without a limit) in small: both fit
+    for fps in [7.0, 60.0, 999.0, 1000.0, 9999.0] {
+        let lcd = draw(&mut Afterburner::default(), playing(Some(fps)));
+        assert!(separated(&lcd), "{fps}");
+        assert_eq!(lit(&lcd, (SEPARATOR + 1, RIGHT.0 - 1), (0, LCD_HEIGHT - 1)), 0, "{fps}");
+        assert_eq!(lit(&lcd, (RIGHT.1 + 1, LCD_WIDTH - 1), (0, LCD_HEIGHT - 1)), 0, "{fps}");
+        assert_eq!(lit(&lcd, RIGHT, (CURVE.0 - 3, CURVE.0 - 1)), 0, "{fps}: clear of the curve");
+    }
+}
+
+#[test]
+fn a_list_when_the_lines_need_the_room() {
+    // the clock speed makes the line too long: on its own line, but then there are six
+    let mut all = ticked(&[0, 1, 3, 8, 10, 12, 14, 15]);
+    all.push(Reading { on_lcd: true, ..reading(CPU_CLOCK, "CPU clock", "MHz", 4500.0) });
+    assert!(beside(&chosen(&all), Lang::Fr).is_none());
+    let lcd = draw(&mut Afterburner::default(), Ok(Some(all)));
+    assert!(!separated(&lcd));
+    assert_eq!(end(&lcd), FAR - 1, "a long line: up to the edge");
+    // five short ones have the room
+    let five = ticked(&[0, 1, 2, 8, 10, 12, 14, 15]);
+    assert_eq!(beside(&chosen(&five), Lang::Fr).unwrap().len(), 5);
+    assert!(separated(&draw(&mut Afterburner::default(), Ok(Some(five)))));
+    // no frame rate ticked, or nothing else: the values are near their names
+    for places in [&[0, 1, 8, 10][..], &[12]] {
+        let lcd = draw(&mut Afterburner::default(), Ok(Some(ticked(places))));
+        assert!(!separated(&lcd));
+        assert_eq!(end(&lcd), NEAR - 1, "{places:?}");
+    }
+}
+
+#[test]
+fn the_curve_keeps_the_lowest_of_each_second() {
+    let mut g = Game::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    for (ms, fps) in [(0, 120.0), (250, 90.0), (500, 110.0), (1100, 115.0), (1900, 116.0), (2050, 60.0), (3000, 118.0)] {
+        assert!(g.update(fps, at(ms)));
+    }
+    assert_eq!(g.curve, [90.0, 115.0, 60.0, 118.0], "on the beat, whatever the drawing times");
+    // the computer slept: no burst of columns to catch up
+    for ms in [60_000, 60_250, 60_999] {
+        g.update(100.0, at(ms));
+    }
+    assert_eq!(g.curve, [90.0, 115.0, 60.0, 118.0, 100.0]);
+    for s in 61..200 {
+        g.update(s as f32, at(s * 1000));
+    }
+    assert_eq!((g.curve.len(), g.curve[0], g.curve[COLUMNS - 1]), (COLUMNS, 155.0, 199.0));
+}
+
+#[test]
+fn the_curve_is_drawn_from_the_right() {
+    let mut a = Afterburner::default();
+    let start = Instant::now();
+    let curve = |a: &mut Afterburner, fps, s| draw_at(a, playing(Some(fps)), start + Duration::from_secs(s));
+    let lcd = curve(&mut a, 120.0, 0);
+    assert_eq!(lit(&lcd, RIGHT, CURVE), 1);
+    assert!(lcd.get_pixel(RIGHT.1, CURVE.0), "the highest value at the top");
+    curve(&mut a, 60.0, 1);
+    let lcd = curve(&mut a, 120.0, 2);
+    let middle = CURVE.0 + (CURVE.1 - CURVE.0).div_ceil(2);
+    assert!(lcd.get_pixel(RIGHT.1 - 1, middle - 1) || lcd.get_pixel(RIGHT.1 - 1, middle), "half of it halfway");
+    assert_eq!(lit(&lcd, RIGHT, (middle + 1, CURVE.1)), 0);
+    for s in 3..100 {
+        curve(&mut a, 120.0, s);
+    }
+    let lcd = curve(&mut a, 120.0, 100);
+    assert_eq!(lit(&lcd, RIGHT, CURVE), COLUMNS, "a steady game: one line, all the width");
+    // another applet was shown meanwhile
+    a.on_show(&test_context());
+    assert_eq!(lit(&curve(&mut a, 120.0, 101), RIGHT, CURVE), 1);
+}
+
+#[test]
+fn the_time_when_no_game_runs() {
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    let right = |lcd: &G13LcdBuffer| lit(lcd, RIGHT, (0, 4));
+    let mut a = Afterburner::default();
+    // Afterburner says 0, or nothing at all
+    let idle = draw_at(&mut a, playing(Some(0.0)), at(0));
+    assert!(separated(&idle));
+    assert_eq!(right(&idle), 0, "no \"FPS\" above the time");
+    assert_eq!(idle, draw_at(&mut a, playing(None), at(1)));
+    let game = draw_at(&mut a, playing(Some(90.0)), at(2));
+    assert!(right(&game) > 0);
+    // loading: still the game, its curve falls to 0
+    let loading = draw_at(&mut a, playing(Some(0.0)), at(4));
+    assert!(right(&loading) > 0 && loading.get_pixel(RIGHT.1, CURVE.1));
+    assert!(right(&draw_at(&mut a, playing(Some(80.0)), at(6))) > 0);
+    assert!(right(&draw_at(&mut a, playing(None), at(10))) > 0);
+    // over
+    assert_eq!(draw_at(&mut a, playing(Some(0.0)), at(11)), idle);
+    // the next game starts a new curve
+    draw_at(&mut a, playing(Some(75.0)), at(12));
+    assert_eq!(a.game.curve, [75.0]);
+    // Afterburner closed
+    draw_at(&mut a, Ok(None), at(30));
+    assert!(a.game.curve.is_empty());
 }

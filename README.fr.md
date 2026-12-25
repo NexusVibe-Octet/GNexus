@@ -43,7 +43,7 @@ Il tourne dans la zone de notification, sans logiciel Logitech, et fonctionne sa
 - Effets de rétroéclairage : cycle de couleurs, respiration, extinction après inactivité
 - Macros : éditeur, bibliothèque, enregistrement avec la touche RECORD (MR)
 - Stick en quatre touches, en joystick analogique d'une manette Xbox 360 virtuelle, ou en souris
-- Applets de l'écran LCD : horloge, chronomètre, minuteur, moniteur système, mesures de MSI Afterburner (températures, charge, FPS ; Windows), lecture en cours (commandes média), choix du profil ; choix et ordre des applets, et **vos propres applets en Lua** ([guide, en anglais](docs/APPLETS.md))
+- Applets de l'écran LCD : horloge, chronomètre, minuteur, moniteur système, mesures de MSI Afterburner (températures, charge, FPS avec leur courbe ; Windows), lecture en cours (commandes média), choix du profil ; choix et ordre des applets, et **vos propres applets en Lua** ([guide, en anglais](docs/APPLETS.md))
 - Overlay en jeu pour modifier les touches sans quitter le jeu
 - Import / export des profils Logitech Gaming Software (`.xml`)
 

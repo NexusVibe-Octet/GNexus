@@ -326,7 +326,7 @@ est éteint.
 | **Chrono** (`stopwatch`) | temps écoulé en grand (`MM:SS.d`, `H:MM:SS` au-delà d'une heure), dernier tour dans la barre du haut ; continue quand une autre applet est affichée | START / PAUSE · TOUR (en marche) · RAZ (en pause) |
 | **Minuteur** (`timer`) | temps restant en grand (arrondi au-dessus) ; 5 min au départ, 1 à 99 min | −1 MIN · +1 MIN · START / PAUSE · RAZ |
 | **Système** | CPU et RAM en barres (`sysinfo`) | — |
-| **MSI Afterburner** (`afterburner`, Windows, à activer) | températures, charges et FPS mesurés par Afterburner, une ligne par élément (voir plus bas) | HAUT · BAS au-delà de cinq lignes |
+| **MSI Afterburner** (`afterburner`, Windows, à activer) | températures et charges mesurées par Afterburner, une ligne par élément ; FPS en grand avec leur courbe, ou l'heure hors jeu (voir plus bas) | HAUT · BAS au-delà de cinq lignes |
 
 Ids des autres applets : `profile`, `profiles`, `media`, `clock`, `system` (`Applet::id`,
 `lcd::built_in`).
@@ -362,7 +362,16 @@ applet par le SDK LCD de Logitech ; ici G Nexus lit ses mesures.
 - **Lignes** (`rows`) : ce qui concerne le même élément (GPU, VRAM, CPU, FPS) partage une ligne tant que
   ça tient ; numéro de carte seulement s'il y en a plusieurs, numéro de cœur pour « CPU3 ». Les autres
   mesures gardent leur nom, traduit par Afterburner, ou anglais si la police n'a pas ses lettres.
-  Cinq lignes au plus sans en-tête ; au-delà, pages de quatre avec HAUT / BAS.
+- **FPS à part** (`beside`) : quand les FPS font partie des mesures, ils quittent la liste pour la droite de
+  l'écran (45 colonnes, derrière un trait), en grand, au-dessus de leur courbe ; une à cinq lignes à gauche.
+  Si les autres lignes n'y tiennent pas, ou sans FPS : une liste simple, cinq lignes au plus sans en-tête,
+  au-delà des pages de quatre avec HAUT / BAS. Les valeurs de la liste s'arrêtent à la colonne 120, près des
+  noms, ou au bord droit dès qu'une ligne est trop longue.
+- **Courbe** (`Game`) : une colonne par seconde, le plus bas de la seconde (pour voir les ralentissements),
+  45 au plus, échelle de 0 au plus haut affiché. Elle repart de zéro quand l'applet est affichée : rien n'est
+  lu quand elle ne l'est pas.
+- **Hors jeu** : Afterburner donne 0 FPS ou pas de valeur. Au bout de 5 s (pour ne pas confondre avec un
+  chargement), l'heure remplace les FPS et la courbe ; tout de suite si aucun jeu n'a encore été vu.
 - **À activer** : `Applet::on_request` laisse l'applet hors du cycle tant qu'elle n'est pas cochée dans
   *Paramètres › Clavier G13 › Écran LCD* (inutile sans Afterburner). Absente sous Linux
   (`platform::AFTERBURNER`).

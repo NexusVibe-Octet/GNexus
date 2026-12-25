@@ -2,18 +2,23 @@
 //! thing measured, as Afterburner itself showed them with Logitech Gaming Software.
 //!
 //! ```text
-//! GPU           39°C   1%
-//! CPU           38°C   2%
-//! FPS                 144
-//! FPS MIN              97
-//! FPS MOY             131
+//! GPU       60°C  97% │  FPS
+//! CPU       57°C  42% │  115    (large)
+//! FPS MIN          30 │
+//! FPS MOY         115 │ ‾‾\/‾‾  (the last 45 seconds)
 //! ```
 //!
 //! What is shown is chosen in Afterburner ("Show on the Logitech keyboard's LCD", for
-//! each graph); when nothing is ticked there, the lines above.
+//! each graph); when nothing is ticked there, the lines above. The time takes the place
+//! of the frame rate while no game runs. Without a frame rate, or when the lines need the
+//! whole screen, they are simply listed.
 
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use chrono::Timelike;
 use g13_core::lcd::drawable;
-use g13_core::{G13LcdBuffer, LCD_WIDTH};
+use g13_core::{G13LcdBuffer, LCD_HEIGHT, LCD_WIDTH};
 
 use super::applets::{centered, header, marquee};
 use super::i18n::{Lang, tr};
@@ -54,6 +59,23 @@ const PAGE: usize = 4;
 const LINE: usize = 8;
 /// Left and right margins.
 const MARGIN: usize = 2;
+/// Where the values of a list end: near their names, or at the edge when a line is long.
+const NEAR: usize = 120;
+const FAR: usize = LCD_WIDTH - MARGIN;
+
+/// Beside the frame rate: where the values end, the line that separates them, then the
+/// first and last columns of the frame rate.
+const BESIDE: usize = 106;
+const SEPARATOR: usize = 111;
+const RIGHT: (usize, usize) = (114, 158);
+/// Rows of the curve.
+const CURVE: (usize, usize) = (27, 42);
+
+/// The curve has one column per second.
+const COLUMN: Duration = Duration::from_secs(1);
+const COLUMNS: usize = RIGHT.1 - RIGHT.0 + 1;
+/// No image for this long: the game is over (rather than loading).
+const OVER: Duration = Duration::from_secs(5);
 
 /// One line: what it is about, then its values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,12 +88,96 @@ impl Row {
     fn text(&self) -> String {
         self.values.join(" ")
     }
+
+    /// With one space between the label and the values.
+    fn width(&self) -> usize {
+        text_width(&format!("{} {}", self.label, self.text()))
+    }
+
+    /// The values end at column `end` (excluded); the label scrolls when it is too long.
+    fn draw(&self, lcd: &mut G13LcdBuffer, y: usize, end: usize, frame: u64) {
+        let values = self.text();
+        let x = end.saturating_sub(text_width(&values));
+        lcd.draw_text(x, y, &values);
+        marquee(lcd, MARGIN, y, x.saturating_sub(MARGIN + 5), &self.label, frame);
+    }
+}
+
+/// The game being played, as its frame rate tells.
+#[derive(Default)]
+struct Game {
+    /// Frames per second, the lowest of each second, the oldest first.
+    curve: VecDeque<f32>,
+    /// Beginning of the last second of the curve.
+    second: Option<Instant>,
+    /// When there was last an image.
+    seen: Option<Instant>,
+}
+
+impl Game {
+    /// Is there a game, now that Afterburner counts `fps`?
+    fn update(&mut self, fps: f32, now: Instant) -> bool {
+        if fps > 0.0 {
+            self.seen = Some(now);
+        }
+        if self.seen.is_none_or(|t| now.saturating_duration_since(t) >= OVER) {
+            *self = Self::default();
+            return false;
+        }
+        let begun = self.second.map(|t| (t, now.saturating_duration_since(t)));
+        match (begun, self.curve.back_mut()) {
+            (Some((_, d)), Some(last)) if d < COLUMN => *last = last.min(fps),
+            _ => {
+                // on the beat, unless seconds were missed (the computer slept)
+                self.second = Some(match begun {
+                    Some((t, d)) if d < 2 * COLUMN => t + COLUMN,
+                    _ => now,
+                });
+                if self.curve.len() == COLUMNS {
+                    self.curve.pop_front();
+                }
+                self.curve.push_back(fps);
+            }
+        }
+        true
+    }
+
+    /// The frame rate in large, above its curve.
+    fn draw(&self, lcd: &mut G13LcdBuffer, fps: f32) {
+        on_the_right(lcd, 1, "FPS", 1);
+        let text = format!("{fps:.0}");
+        if G13LcdBuffer::text_width(&text, 2) <= COLUMNS {
+            on_the_right(lcd, 10, &text, 2);
+        } else {
+            on_the_right(lcd, 14, &text, 1);
+        }
+        // from 0: a drop looks as deep as it is
+        let highest = self.curve.iter().copied().fold(1.0, f32::max);
+        let height = (CURVE.1 - CURVE.0) as f32;
+        let row = |v: f32| CURVE.1 - (v / highest * height).round() as usize;
+        let first = RIGHT.1 + 1 - self.curve.len();
+        let mut before = None;
+        for (i, &v) in self.curve.iter().enumerate() {
+            let y = row(v);
+            let from = before.replace(y).unwrap_or(y);
+            for y in y.min(from)..=y.max(from) {
+                lcd.set_pixel(first + i, y, true);
+            }
+        }
+    }
+}
+
+/// `text` in the middle of the right part.
+fn on_the_right(lcd: &mut G13LcdBuffer, y: usize, text: &str, scale: usize) {
+    let w = G13LcdBuffer::text_width(text, scale).min(COLUMNS);
+    lcd.draw_text_scaled(RIGHT.0 + (COLUMNS - w) / 2, y, text, scale);
 }
 
 #[derive(Default)]
 pub struct Afterburner {
     page: usize,
     pages: usize,
+    game: Game,
 }
 
 impl Applet for Afterburner {
@@ -97,6 +203,8 @@ impl Applet for Afterburner {
 
     fn on_show(&mut self, _ctx: &LcdContext<'_>) {
         self.page = 0;
+        // nothing was read while another applet was shown
+        self.game = Game::default();
     }
 
     fn on_key(&mut self, index: usize, _ctx: &LcdContext<'_>) -> LcdAction {
@@ -109,10 +217,32 @@ impl Applet for Afterburner {
     }
 
     fn render(&mut self, lcd: &mut G13LcdBuffer, ctx: &LcdContext<'_>) {
-        let rows = match &*ctx.readings {
-            Ok(Some(all)) => rows(all, ctx.lang),
+        let chosen = match &*ctx.readings {
+            Ok(Some(all)) => chosen(all),
             _ => Vec::new(),
         };
+        let fps = chosen.iter().find(|r| r.source == Some(FPS)).map(|r| r.value.unwrap_or(0.0).max(0.0).round());
+        // followed even when the lines leave it no room for now
+        let playing = self.game.update(fps.unwrap_or(0.0), ctx.mono);
+        if let Some(fps) = fps
+            && let Some(rows) = beside(&chosen, ctx.lang)
+        {
+            (self.page, self.pages) = (0, 1);
+            let step = if rows.len() == FULL { LINE } else { LINE + 2 };
+            let top = (LCD_HEIGHT - (rows.len() * step - (step - 7))) / 2;
+            for (i, row) in rows.iter().enumerate() {
+                row.draw(lcd, top + i * step, BESIDE, ctx.frame);
+            }
+            lcd.fill_rect(SEPARATOR, 0, 1, LCD_HEIGHT, true);
+            if playing {
+                self.game.draw(lcd, fps);
+            } else {
+                on_the_right(lcd, 5, &format!("{:02}", ctx.now.hour()), 2);
+                on_the_right(lcd, 24, &format!("{:02}", ctx.now.minute()), 2);
+            }
+            return;
+        }
+        let rows = rows(&chosen, FAR - MARGIN, ctx.lang);
         self.pages = if rows.len() > FULL { rows.len().div_ceil(PAGE) } else { 1 };
         self.page = self.page.min(self.pages - 1);
         if rows.is_empty() {
@@ -128,12 +258,10 @@ impl Applet for Afterburner {
                 (&rows[..], 11)
             }
         };
+        // the same on every page
+        let end = if rows.iter().all(|r| r.width() <= NEAR - MARGIN) { NEAR } else { FAR };
         for (i, row) in shown.iter().enumerate() {
-            let y = top + i * LINE;
-            let values = row.text();
-            let x = LCD_WIDTH.saturating_sub(MARGIN + text_width(&values));
-            lcd.draw_text(x, y, &values);
-            marquee(lcd, MARGIN, y, x.saturating_sub(MARGIN + 5), &row.label, ctx.frame);
+            row.draw(lcd, top + i * LINE, end, ctx.frame);
         }
     }
 }
@@ -148,17 +276,26 @@ fn why_nothing(readings: &PlatformResult<Option<Vec<Reading>>>) -> &'static str 
     }
 }
 
-/// Width without the gap after the last letter.
 fn text_width(text: &str) -> usize {
-    G13LcdBuffer::text_width(text, 1).saturating_sub(1)
+    G13LcdBuffer::text_width(text, 1)
 }
 
-/// The readings to show, as lines: those of a same part share one while they fit.
-fn rows(all: &[Reading], lang: Lang) -> Vec<Row> {
-    let mut chosen: Vec<&Reading> = all.iter().filter(|r| r.on_lcd).collect();
-    if chosen.is_empty() {
-        chosen = DEFAULT.iter().filter_map(|&s| first(all, s)).collect();
-    }
+/// The readings to show: those ticked in Afterburner, in its order.
+fn chosen(all: &[Reading]) -> Vec<&Reading> {
+    let ticked: Vec<&Reading> = all.iter().filter(|r| r.on_lcd).collect();
+    if ticked.is_empty() { DEFAULT.iter().filter_map(|&s| first(all, s)).collect() } else { ticked }
+}
+
+/// The lines beside the frame rate, `None` when there is no room for it.
+fn beside(chosen: &[&Reading], lang: Lang) -> Option<Vec<Row>> {
+    let others: Vec<&Reading> = chosen.iter().copied().filter(|r| r.source != Some(FPS)).collect();
+    let rows = rows(&others, BESIDE - MARGIN, lang);
+    let fits = (1..=FULL).contains(&rows.len()) && rows.iter().all(|r| r.width() <= BESIDE - MARGIN);
+    fits.then_some(rows)
+}
+
+/// These readings as lines: those of a same part share one while they fit in `width`.
+fn rows(chosen: &[&Reading], width: usize, lang: Lang) -> Vec<Row> {
     let mut cards: Vec<u32> = chosen.iter().filter_map(|r| r.gpu).collect();
     cards.sort_unstable();
     cards.dedup();
@@ -168,7 +305,7 @@ fn rows(all: &[Reading], lang: Lang) -> Vec<Row> {
         // the last line of that part (it may already have overflowed into a second one)
         if let Some(row) = rows.iter_mut().rev().find(|row| row.label == label && shared(r)) {
             let wide = format!("{label} {} {value}", row.text());
-            if text_width(&wide) <= LCD_WIDTH - 2 * MARGIN {
+            if text_width(&wide) <= width {
                 row.values.push(value);
                 continue;
             }

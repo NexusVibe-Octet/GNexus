@@ -148,6 +148,13 @@ fn fake_afterburner(length: Duration) {
             let phase = start.elapsed().as_secs_f32() / period * std::f32::consts::TAU;
             Some(low + (high - low) * (0.5 - 0.5 * phase.cos()))
         };
+        // a game that stutters now and then, and is left for the last 20 s of each 80 s
+        let t = start.elapsed().as_secs() % 80;
+        let fps = match t {
+            60.. => Some(0.0),
+            _ if t % 17 >= 15 => Some(30.0),
+            _ => wave(108.0, 121.0, 9.0),
+        };
         let r = |source, gpu, name: &str, unit: &str, value| Reading {
             source: Some(source),
             gpu,
@@ -164,9 +171,9 @@ fn fake_afterburner(length: Duration) {
             r(0x30, Some(0), "GPU usage", "%", wave(1.0, 100.0, 15.0)),
             r(0x80, None, "CPU temperature", "°C", wave(38.0, 81.0, 30.0)),
             r(0x90, None, "CPU usage", "%", wave(2.0, 64.0, 11.0)),
-            r(0x50, None, "Framerate", "FPS", wave(97.0, 165.0, 9.0)),
-            r(0x52, None, "Framerate Min", "FPS", Some(97.0)),
-            r(0x53, None, "Framerate Avg", "FPS", Some(131.0)),
+            r(0x50, None, "Framerate", "FPS", fps),
+            r(0x52, None, "Framerate Min", "FPS", Some(30.0)),
+            r(0x53, None, "Framerate Avg", "FPS", Some(112.0)),
         ]
     };
     let mut shared = match fake::Shared::new(fake::bytes(&values()).len()) {

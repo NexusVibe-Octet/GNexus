@@ -43,7 +43,7 @@ It runs in the notification area, needs no Logitech software, and keeps working 
 - Backlight effects: colour cycle, breathing, off when idle
 - Macros: editor, library, recording with the RECORD (MR) key
 - Stick as four keys, as the analog stick of a virtual Xbox 360 controller, or as a mouse
-- LCD screen applets: clock, stopwatch, timer, system monitor, MSI Afterburner readings (temperatures, load, FPS; Windows), now playing (media controls), profile picker; choose and order them, and **write your own in Lua** ([guide](docs/APPLETS.md))
+- LCD screen applets: clock, stopwatch, timer, system monitor, MSI Afterburner readings (temperatures, load, FPS with their graph; Windows), now playing (media controls), profile picker; choose and order them, and **write your own in Lua** ([guide](docs/APPLETS.md))
 - In-game overlay to edit keys without leaving the game
 - Import / export of Logitech Gaming Software profiles (`.xml`)
 
