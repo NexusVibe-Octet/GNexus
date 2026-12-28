@@ -45,7 +45,7 @@ Il tourne dans la zone de notification, sans logiciel Logitech, et fonctionne sa
 - Stick en quatre touches, en joystick analogique d'une manette Xbox 360 virtuelle, ou en souris
 - Applets de l'écran LCD : horloge, chronomètre, minuteur, moniteur système, mesures de MSI Afterburner (températures, charge, FPS avec leur courbe ; Windows), lecture en cours (commandes média), choix du profil ; choix et ordre des applets, et **vos propres applets en Lua** ([guide, en anglais](docs/APPLETS.md))
 - Overlay en jeu pour modifier les touches sans quitter le jeu
-- Import / export des profils Logitech Gaming Software (`.xml`)
+- Import / export des profils Logitech Gaming Software (`.xml`). Une affectation complète du stick G13 en souris peut être importée si elle est compatible avec le mode commun à tout le profil. Les affectations du stick différentes ou incomplètes et les entrées G13 actives non reconnues empêchent l'activation automatique et sont signalées ; l'application du mode souris aux banques sans affectation correspondante est également signalée. La vitesse LGS n'est pas importée : ajustez au besoin la vitesse et la zone morte par défaut de G Nexus.
 
 **G502 X PLUS**
 - Paliers DPI, fréquence, éclairage

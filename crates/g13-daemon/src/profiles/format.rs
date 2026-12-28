@@ -195,6 +195,12 @@ pub struct StickDto {
     pub speed: u16,
 }
 
+impl Default for StickDto {
+    fn default() -> Self {
+        Self { mode: StickModeDto::default(), deadzone: default_deadzone(), target: PadStickDto::default(), speed: default_speed() }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PadStickDto {
