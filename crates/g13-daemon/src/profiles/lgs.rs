@@ -33,6 +33,10 @@
 //!   reported as a whole, never partly converted. Text blocks, Lua scripts and
 //!   layout-dependent hotkeys such as undo are also reported, not guessed.
 //!   Timed and mouse-containing chords still need an LGS / G13 comparison.
+//! * A complete G26–G29 `<mouse>` assignment can select the profile-wide mouse
+//!   mode. Incomplete or conflicting stick assignments and unrecognized active
+//!   G13 inputs prevent it; applying the mode to other banks is also reported.
+//!   LGS speed is not imported: G Nexus defaults and response may differ.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -40,7 +44,7 @@ use std::fmt::Write as _;
 use indexmap::IndexMap;
 
 use super::ProfileError;
-use super::format::{ActionDto, BankDto, FileDto, MacroDto, ModeDto, StickModeDto};
+use super::format::{ActionDto, BankDto, FileDto, MacroDto, ModeDto, StickDto, StickModeDto};
 use super::rules::MatchRule;
 use crate::engine::bindings::{Input, MBank};
 use crate::engine::macros::MIN_LOOP_PERIOD;
@@ -48,6 +52,7 @@ use crate::keycode::{KeyChord, KeyCode, MouseButton};
 
 const G13_CATEGORY: &str = "Logitech.Gaming.LeftHandedController";
 const G13_MODEL: &str = "Logitech.Gaming.LeftHandedController.G13";
+const LGS_STICK_MOUSE_NS: &str = "http://www.logitech.com/Cassandra/2010.1/Macros/Mouse";
 const LCORE_PATH: &str = r"C:\PROGRAM FILES\LOGITECH GAMING SOFTWARE\LCORE.EXE";
 
 /// LGS context id ↔ our binding id.
@@ -239,8 +244,11 @@ pub fn import(xml: &str) -> Result<LgsImport, ProfileError> {
         }
     }
 
-    // G13 assignments: keep the active one (backup="false"), custom before default
+    // G13 assignments: keep the active one (backup="false"), custom before default.
+    // Do not infer a global mouse mode from contradictory or malformed stick entries.
     let mut chosen: IndexMap<(MBank, String), (bool, String)> = IndexMap::new();
+    let mut ambiguous_stick = HashSet::new();
+    let mut invalid_stick = false;
     for group in profile
         .children()
         .filter(|c| c.tag_name().name() == "assignments" && c.attribute("devicecategory") == Some(G13_CATEGORY))
@@ -249,21 +257,107 @@ pub fn import(xml: &str) -> Result<LgsImport, ProfileError> {
             if a.attribute("backup") == Some("true") {
                 continue;
             }
-            let (Some(ctx), Some(guid)) = (a.attribute("contextid"), a.attribute("macroguid")) else { continue };
+            let Some(ctx) = a.attribute("contextid") else {
+                // Without a context it could be a stick direction.
+                invalid_stick = true;
+                continue;
+            };
+            let context = CONTEXTS.iter().find(|(c, _)| *c == ctx);
+            // An unrecognized G13 context might be a malformed stick direction;
+            // do not treat its bank as empty when choosing a profile-wide mode.
+            invalid_stick |= context.is_none() && Input::from_id(ctx).is_none();
+            let id = context.map_or(ctx.to_string(), |(_, ours)| (*ours).to_string());
+            let stick = context.is_some()
+                || CONTEXTS.iter().any(|(c, _)| c.eq_ignore_ascii_case(ctx.trim()))
+                || matches!(Input::from_id(ctx.trim()), Some(Input::Stick(_)));
+            // Only the documented G26–G29 context IDs are evidence of LGS mouse mode.
+            invalid_stick |= stick && context.is_none();
+            if stick && (a.attribute("backup").is_some_and(|v| v != "false")
+                || a.attribute("original").is_some_and(|v| !matches!(v, "true" | "false")))
+            {
+                invalid_stick = true;
+            }
             let bank = match a.attribute("shiftstate") {
                 Some("1") => MBank::M1,
                 Some("2") => MBank::M2,
                 Some("3") => MBank::M3,
-                _ => continue,
+                _ => {
+                    invalid_stick |= stick;
+                    continue;
+                }
             };
+            let Some(guid) = a.attribute("macroguid") else {
+                invalid_stick |= stick;
+                continue;
+            };
+            invalid_stick |= stick && guid.trim().is_empty();
             let custom = a.attribute("original") != Some("true");
-            let id = CONTEXTS.iter().find(|(c, _)| *c == ctx).map_or(ctx.to_string(), |(_, ours)| (*ours).to_string());
             let key = (bank, id);
+            let guid = guid.to_uppercase();
+            if stick && let Some((prev_custom, prev_guid)) = chosen.get(&key) {
+                if *prev_custom == custom && *prev_guid != guid {
+                    ambiguous_stick.insert(key.clone());
+                } else if !prev_custom && custom {
+                    // A custom binding resolves conflicts among older defaults.
+                    ambiguous_stick.remove(&key);
+                }
+            }
             if chosen.get(&key).is_none_or(|(prev_custom, _)| custom || !prev_custom) {
-                chosen.insert(key, (custom, guid.to_uppercase()));
+                chosen.insert(key, (custom, guid));
             }
         }
     }
+    for bank in MBank::ALL {
+        for (_, id) in CONTEXTS {
+            if ambiguous_stick.contains(&(bank, (*id).to_string())) {
+                skipped.push(format!("{bank:?} {id} : plusieurs affectations actives ambiguës, à vérifier"));
+            }
+        }
+    }
+
+    // LGS writes mouse mode as a <mouse> macro on all four directions in an
+    // M-bank. Our current profile has one stick mode for all banks: only select
+    // it if no other bank has a different, partial or unresolved assignment.
+    let mut mouse_banks = Vec::new();
+    let mut banks_with_mouse = Vec::new();
+    let mut conflicting_stick = false;
+    for bank in MBank::ALL {
+        let mut assigned = 0;
+        let mut mice = 0;
+        for (_, id) in CONTEXTS {
+            if let Some((_, guid)) = chosen.get(&(bank, (*id).to_string())) {
+                assigned += 1;
+                if matches!(macros.get(guid), Some((_, Ok(ConvertedMacro::StickMouse)))) {
+                    mice += 1;
+                }
+            }
+        }
+        if mice > 0 {
+            banks_with_mouse.push(bank);
+        }
+        if mice == CONTEXTS.len() {
+            mouse_banks.push(bank);
+        } else if assigned > 0 {
+            conflicting_stick = true;
+        }
+    }
+    let names = |banks: &[MBank]| banks.iter().map(|b| format!("{b:?}")).collect::<Vec<_>>().join(", ");
+    if !mouse_banks.is_empty() && !conflicting_stick && !invalid_stick && ambiguous_stick.is_empty() {
+        dto.stick = Some(StickDto { mode: StickModeDto::Mouse, ..StickDto::default() });
+        if mouse_banks.len() != MBank::ALL.len() {
+            skipped.push(format!(
+                "mode souris identifié pour {} : G Nexus l'applique à tout le profil (M1, M2 et M3), y compris les banques non identifiées comme souris ; vérifiez-les",
+                names(&mouse_banks)
+            ));
+        }
+        skipped.push("vitesse LGS non importée : vitesse et zone morte par défaut de G Nexus ; ajustez-les, la réponse du curseur peut différer".into());
+    } else if !banks_with_mouse.is_empty() {
+        skipped.push(format!(
+            "mode souris LGS détecté pour {} mais non activé : affectations incomplètes, ambiguës ou différentes entre banques M ; vérifiez le profil",
+            names(&banks_with_mouse)
+        ));
+    }
+
     // Only the selected G13 assignments acquire macro definitions. Reusing the
     // same GUID reuses one definition; different GUIDs never overwrite each
     // other, even when LGS gives them the same name.
@@ -284,6 +378,13 @@ pub fn import(xml: &str) -> Result<LgsImport, ProfileError> {
                             unique
                         });
                         ActionDto::Macro { name: assigned.clone() }
+                    }
+                    ConvertedMacro::StickMouse => {
+                        if !CONTEXTS.iter().any(|(_, direction)| *direction == id) {
+                            skipped.push(format!("{bank:?} {id} « {name} » : mode souris du stick non applicable à cette touche"));
+                        }
+                        // Direction assignments were considered together above.
+                        continue;
                     }
                 };
                 dto.banks.get_mut(bank).keys.insert(id, action);
@@ -344,6 +445,8 @@ fn sort_keys(b: &mut BankDto) {
 enum ConvertedMacro {
     Direct(ActionDto),
     Sequence(MacroDto),
+    /// A mode marker for all four stick directions, not an individual action.
+    StickMouse,
 }
 
 /// LGS's repeat interval defaults to 25 ms when not present. The delay is
@@ -566,6 +669,13 @@ fn convert_macro(m: roxmltree::Node<'_, '_>) -> Result<ConvertedMacro, String> {
         }
         "multikey" => multikey(body, play),
         _ if !matches!(play, Playback::Once) => Err("répétition de ce type de commande non prise en charge".into()),
+        "mouse" => {
+            if body.tag_name().namespace() != Some(LGS_STICK_MOUSE_NS) {
+                return Err("espace de noms inattendu pour le mode souris du stick".into());
+            }
+            leaf(body, &[])?;
+            Ok(ConvertedMacro::StickMouse)
+        }
         _ => convert_direct(body).map(ConvertedMacro::Direct),
     }
 }
@@ -851,6 +961,248 @@ mod tests {
 
     fn assignment(guid: &str, id: &str, shift: u8) -> String {
         format!(r#"<assignment macroguid="{guid}" contextid="{id}" shiftstate="{shift}" backup="false"/>"#)
+    }
+
+    // Synthetic, minimized examples of the mouse macro and active G26–G29
+    // assignments visible in this public LGS G13 profile (not copied wholesale):
+    // https://gist.github.com/andripwn/2dc9078165a87ab5e68c8f29555782b9
+    const STICK_MOUSE: &str = r#"<macro guid="mouse" name="Souris">
+        <mouse xmlns="http://www.logitech.com/Cassandra/2010.1/Macros/Mouse"/></macro>"#;
+    const STICK_CLICK: &str = r#"<macro guid="click" name="Click">
+        <mousefunction xmlns="http://www.logitech.com/Cassandra/2010.1/Macros/MouseFunction">
+        <do task="leftclick"/></mousefunction></macro>"#;
+    const LETTER_W: &str = r#"<macro guid="w" name="W">
+        <keystroke xmlns="http://www.logitech.com/Cassandra/2010.1/Macros/Keystroke">
+        <key value="W"/></keystroke></macro>"#;
+
+    fn mouse_directions(bank: u8) -> String {
+        ["G26", "G27", "G28", "G29"].iter().map(|id| assignment("mouse", id, bank)).collect()
+    }
+
+    fn imported_stick_mode(imported: &LgsImport) -> crate::engine::bindings::StickMode {
+        from_dto(imported.dto.clone()).unwrap().profile.stick.mode
+    }
+
+    #[test]
+    fn lgs_stick_mouse_dto_defaults_match_deserialization() {
+        let from_empty: StickDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(serde_json::to_value(StickDto::default()).unwrap(), serde_json::to_value(from_empty).unwrap());
+    }
+
+    #[test]
+    fn lgs_stick_mouse_single_bank_is_applied_globally_with_explicit_warnings() {
+        use crate::engine::bindings::{StickConfig, StickMode};
+        use crate::profiles::{dto_to_toml, from_toml};
+
+        let macros = format!("{STICK_MOUSE}{STICK_CLICK}{LETTER_W}");
+        let assignments = format!("{}{}{}", mouse_directions(1), assignment("click", "G25", 1), assignment("w", "G1", 2));
+        let imported = import(&profile_xml(&macros, &assignments, "")).unwrap();
+        assert_eq!(imported_stick_mode(&imported), StickMode::Mouse);
+        let stick = imported.dto.stick.as_ref().unwrap();
+        let default = StickConfig::default();
+        assert_eq!(stick.deadzone, (default.deadzone * 100.0).round() as u8);
+        assert_eq!(stick.speed, (default.speed * 100.0).round() as u16);
+        assert_eq!(key(&imported.dto, MBank::M1, "G25").as_deref(), Some(r#"{"mouse":"Left"}"#));
+        assert_eq!(key(&imported.dto, MBank::M2, "G1").as_deref(), Some(r#""W""#));
+        assert!(imported.skipped.iter().any(|s| s.contains("M1") && s.contains("M2") && s.contains("M3")), "{:?}", imported.skipped);
+        assert!(imported.skipped.iter().any(|s| s.contains("vitesse") && s.contains("non importée")), "{:?}", imported.skipped);
+        assert!(!imported.skipped.iter().any(|s| s.contains("non activé")), "{:?}", imported.skipped);
+        // The GUI writes this exact DTO via dto_to_toml, then the engine parses it.
+        let saved = dto_to_toml(&imported.dto).unwrap();
+        let loaded = from_toml(&saved).unwrap();
+        assert_eq!(loaded.profile.stick.mode, StickMode::Mouse);
+        for (_, id) in CONTEXTS {
+            assert!(key(&imported.dto, MBank::M1, id).is_none());
+        }
+    }
+
+    #[test]
+    fn lgs_stick_mouse_import_drives_the_mock_pointer_and_preserves_stick_click() {
+        use crate::device::DeviceEvent;
+        use crate::engine::Engine;
+        use crate::platform::mock::{Injected, RecordingInjector};
+        use g13_core::{G13Key, StickPosition};
+        use std::sync::{Arc, mpsc::channel};
+        use std::time::{Duration, Instant};
+
+        let macros = format!("{STICK_MOUSE}{STICK_CLICK}");
+        let assignments = format!("{}{}", mouse_directions(1), assignment("click", "G25", 1));
+        let imported = import(&profile_xml(&macros, &assignments, "")).unwrap();
+        let text = crate::profiles::dto_to_toml(&imported.dto).unwrap();
+        let doc = crate::profiles::from_toml(&text).unwrap();
+        let rec = Arc::new(RecordingInjector::new());
+        let (tx, _rx) = channel();
+        let mut engine = Engine::new(rec.clone(), tx, doc.profile);
+        engine.handle(DeviceEvent::Connected);
+        engine.handle(DeviceEvent::Stick(StickPosition { raw_x: 0x80, raw_y: 0x80 }));
+        engine.handle(DeviceEvent::Stick(StickPosition { raw_x: 0xff, raw_y: 0x80 }));
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while Instant::now() < until && !events.iter().any(|e| matches!(e, Injected::Move(dx, _) if *dx > 0)) {
+            std::thread::sleep(Duration::from_millis(5));
+            events.extend(rec.take());
+        }
+        engine.handle(DeviceEvent::Stick(StickPosition { raw_x: 0x80, raw_y: 0x80 }));
+        assert!(events.iter().any(|e| matches!(e, Injected::Move(dx, _) if *dx > 0)), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, Injected::Key(..))), "{events:?}");
+        engine.handle(DeviceEvent::Key { key: G13Key::StickClick, pressed: true });
+        engine.handle(DeviceEvent::Key { key: G13Key::StickClick, pressed: false });
+        let clicks: Vec<_> = rec.take().into_iter().filter(|e| matches!(e, Injected::Button(..))).collect();
+        assert_eq!(clicks, vec![Injected::Button(MouseButton::Left, true), Injected::Button(MouseButton::Left, false)]);
+        engine.handle(DeviceEvent::Disconnected);
+    }
+
+    #[test]
+    fn lgs_stick_mouse_in_all_banks_needs_no_bank_conversion_warning() {
+        use crate::engine::bindings::StickMode;
+        let assignments = (1..=3).map(mouse_directions).collect::<String>();
+        let imported = import(&profile_xml(STICK_MOUSE, &assignments, "")).unwrap();
+        assert_eq!(imported_stick_mode(&imported), StickMode::Mouse);
+        assert_eq!(imported.skipped.len(), 1, "{:?}", imported.skipped);
+        assert!(imported.skipped[0].contains("vitesse") && imported.skipped[0].contains("non importée"));
+    }
+
+    #[test]
+    fn lgs_stick_mouse_conflicting_bank_keeps_direction_keys_and_reports_mouse_not_enabled() {
+        use crate::engine::bindings::StickMode;
+        let macros = format!("{STICK_MOUSE}{LETTER_W}{STICK_CLICK}");
+        let assignments = format!("{}{}{}", mouse_directions(1), assignment("w", "G26", 2), assignment("click", "G25", 1));
+        let imported = import(&profile_xml(&macros, &assignments, "")).unwrap();
+        assert_eq!(imported_stick_mode(&imported), StickMode::Keys);
+        assert_eq!(key(&imported.dto, MBank::M2, "STICK_UP").as_deref(), Some(r#""W""#));
+        assert_eq!(key(&imported.dto, MBank::M1, "G25").as_deref(), Some(r#"{"mouse":"Left"}"#));
+        assert!(imported.skipped.iter().any(|s| s.contains("M1") && s.contains("non activé")), "{:?}", imported.skipped);
+    }
+
+    #[test]
+    fn lgs_stick_mouse_requires_all_four_directions() {
+        use crate::engine::bindings::StickMode;
+        for count in 1..4 {
+            let assignments: String = ["G26", "G27", "G28", "G29"][..count]
+                .iter().map(|id| assignment("mouse", id, 1)).collect();
+            let imported = import(&profile_xml(STICK_MOUSE, &assignments, "")).unwrap();
+            assert_eq!(imported_stick_mode(&imported), StickMode::Keys, "{count}");
+            assert!(imported.skipped.iter().any(|s| s.contains("M1") && s.contains("non activé")), "{count}: {:?}", imported.skipped);
+        }
+    }
+
+    #[test]
+    fn lgs_stick_mouse_ignores_backup_and_respects_active_custom_priority() {
+        use crate::engine::bindings::StickMode;
+        let macros = format!("{STICK_MOUSE}{LETTER_W}");
+        let backups: String = ["G26", "G27", "G28", "G29"].iter().map(|id| {
+            format!(r#"<assignment contextid="{id}" macroguid="mouse" shiftstate="1" original="false" backup="true"/>"#)
+        }).collect();
+        let imported = import(&profile_xml(&macros, &format!("{backups}{}", assignment("w", "G26", 1)), "")).unwrap();
+        assert_eq!(imported_stick_mode(&imported), StickMode::Keys);
+        assert_eq!(key(&imported.dto, MBank::M1, "STICK_UP").as_deref(), Some(r#""W""#));
+
+        // An unrecognized backup is not an active, unresolved direction.
+        let old_unknown = r#"<assignment contextid="G026" macroguid="w" shiftstate="2" backup="true"/>"#;
+        let imported = import(&profile_xml(&macros, &format!("{}{old_unknown}", mouse_directions(1)), "")).unwrap();
+        assert_eq!(imported_stick_mode(&imported), StickMode::Mouse, "{:?}", imported.skipped);
+
+        let defaults: String = ["G26", "G27", "G28", "G29"].iter().map(|id| {
+            format!(r#"<assignment contextid="{id}" macroguid="w" shiftstate="1" original="true" backup="false"/>"#)
+        }).collect();
+        // Test both orders: active custom mouse overrides original key defaults.
+        for assignments in [format!("{defaults}{}", mouse_directions(1)), format!("{}{defaults}", mouse_directions(1))] {
+            let imported = import(&profile_xml(&macros, &assignments, "")).unwrap();
+            assert_eq!(imported_stick_mode(&imported), StickMode::Mouse, "{:?}", imported.skipped);
+        }
+    }
+
+    #[test]
+    fn lgs_stick_mouse_refuses_ambiguous_same_priority_assignments() {
+        use crate::engine::bindings::StickMode;
+        let macros = format!("{STICK_MOUSE}{LETTER_W}");
+        let conflict = assignment("w", "G26", 1); // both are active custom entries
+        for assignments in [format!("{}{conflict}", mouse_directions(1)), format!("{conflict}{}", mouse_directions(1))] {
+            let imported = import(&profile_xml(&macros, &assignments, "")).unwrap();
+            assert_eq!(imported_stick_mode(&imported), StickMode::Keys, "{:?}", imported.skipped);
+            assert!(imported.skipped.iter().any(|s| s.contains("M1") && s.contains("STICK_UP") && s.contains("ambigu")), "{:?}", imported.skipped);
+        }
+        // Repeated identical entries are not contradictory.
+        let same = format!("{}{}", mouse_directions(1), assignment("mouse", "G26", 1));
+        let imported = import(&profile_xml(&macros, &same, "")).unwrap();
+        assert_eq!(imported_stick_mode(&imported), StickMode::Mouse, "{:?}", imported.skipped);
+
+        // Conflicting original defaults are superseded by the active custom entry.
+        let old = r#"<assignment contextid="G26" macroguid="w" shiftstate="1" original="true" backup="false"/>
+            <assignment contextid="G26" macroguid="mouse" shiftstate="1" original="true" backup="false"/>"#;
+        let imported = import(&profile_xml(&macros, &format!("{old}{}", mouse_directions(1)), "")).unwrap();
+        assert_eq!(imported_stick_mode(&imported), StickMode::Mouse, "{:?}", imported.skipped);
+        assert!(!imported.skipped.iter().any(|s| s.contains("ambigu")), "{:?}", imported.skipped);
+    }
+
+    #[test]
+    fn lgs_stick_mouse_invalid_assignment_cannot_be_treated_as_an_empty_bank() {
+        use crate::engine::bindings::StickMode;
+        let malformed = [
+            r#"<assignment contextid="G26" shiftstate="2" backup="false"/>"#,
+            r#"<assignment contextid="G26" macroguid="mouse" backup="false"/>"#,
+            r#"<assignment contextid="G26" shiftstate="2" macroguid="mouse" backup="maybe"/>"#,
+            r#"<assignment contextid="G26" shiftstate="2" macroguid="mouse" backup="false" original="maybe"/>"#,
+            r#"<assignment shiftstate="2" macroguid="mouse" backup="false"/>"#,
+            r#"<assignment contextid="g26" shiftstate="2" macroguid="mouse" backup="false"/>"#,
+            r#"<assignment contextid="stick_up" shiftstate="2" macroguid="mouse" backup="false"/>"#,
+            r#"<assignment contextid="  G26  " shiftstate="2" macroguid="mouse" backup="false"/>"#,
+            r#"<assignment contextid="G026" shiftstate="2" macroguid="mouse" backup="false"/>"#,
+            r#"<assignment contextid="UNKNOWN_AXIS" shiftstate="2" macroguid="mouse" backup="false"/>"#,
+            r#"<assignment contextid="" shiftstate="2" macroguid="mouse" backup="false"/>"#,
+            r#"<assignment contextid="G26" shiftstate="2" macroguid="" backup="false"/>"#,
+        ];
+        for bad in malformed {
+            let imported = import(&profile_xml(STICK_MOUSE, &format!("{}{bad}", mouse_directions(1)), "")).unwrap();
+            assert_eq!(imported_stick_mode(&imported), StickMode::Keys, "{bad}: {:?}", imported.skipped);
+            assert!(imported.skipped.iter().any(|s| s.contains("non activé")), "{bad}: {:?}", imported.skipped);
+        }
+    }
+
+    #[test]
+    fn lgs_stick_mouse_does_not_confuse_names_other_macros_or_unsupported_content() {
+        use crate::engine::bindings::StickMode;
+        let bodies = [
+            r#"<mouse/>"#, // inherits the profile namespace, not LGS's Mouse namespace
+            r#"<mouse xmlns="http://www.logitech.com/Cassandra/2010.1/Macros/Mouse" unexpected="1"/>"#,
+            r#"<mouse xmlns="http://www.logitech.com/Cassandra/2010.1/Macros/Mouse"><extra/></mouse>"#,
+            r#"<joystick xmlns="http://www.logitech.com/Cassandra/2010.1/Macros/Joystick"/>"#,
+            r#"<mousefunction xmlns="http://www.logitech.com/Cassandra/2010.1/Macros/MouseFunction"><do task="leftclick"/></mousefunction>"#,
+        ];
+        for body in bodies {
+            let mac = format!(r#"<macro guid="mouse" name="Mouse">{body}</macro>"#);
+            let imported = import(&profile_xml(&mac, &mouse_directions(1), "")).unwrap();
+            assert_eq!(imported_stick_mode(&imported), StickMode::Keys, "{body}: {:?}", imported.skipped);
+        }
+        let repeat = STICK_MOUSE.replace("name=\"Souris\"", "name=\"Souris\" repeatmode=\"pressed\"");
+        let imported = import(&profile_xml(&repeat, &mouse_directions(1), "")).unwrap();
+        assert_eq!(imported_stick_mode(&imported), StickMode::Keys);
+        assert!(!imported.skipped.is_empty());
+    }
+
+    #[test]
+    fn lgs_stick_mouse_only_applies_to_g13_directions_not_a_regular_g_key() {
+        use crate::engine::bindings::StickMode;
+        let xml = profile_xml(STICK_MOUSE, &assignment("mouse", "G1", 1), "");
+        let imported = import(&xml).unwrap();
+        assert_eq!(imported_stick_mode(&imported), StickMode::Keys);
+        assert!(key(&imported.dto, MBank::M1, "G1").is_none());
+        assert!(imported.skipped.iter().any(|s| s.contains("M1") && s.contains("G1")), "{:?}", imported.skipped);
+
+        let xml = format!(r#"<profiles><profile name="Test"><macros>{STICK_MOUSE}</macros>
+          <assignments devicecategory="Logitech.Gaming.Keyboard">{}</assignments></profile></profiles>"#, mouse_directions(1));
+        let imported = import(&xml).unwrap();
+        assert_eq!(imported_stick_mode(&imported), StickMode::Keys);
+        assert!(imported.skipped.is_empty());
+    }
+
+    #[test]
+    fn lgs_stick_mouse_duplicate_guid_is_never_chosen() {
+        use crate::engine::bindings::StickMode;
+        let duplicate = LETTER_W.replace("guid=\"w\"", "guid=\"mouse\"");
+        let imported = import(&profile_xml(&format!("{STICK_MOUSE}{duplicate}"), &mouse_directions(1), "")).unwrap();
+        assert_eq!(imported_stick_mode(&imported), StickMode::Keys);
+        assert!(imported.skipped.iter().all(|s| s.contains("dupliqué")), "{:?}", imported.skipped);
     }
 
     fn sequence_xml(guid: &str, name: &str, attrs: &str, steps: &str) -> String {
@@ -1336,6 +1688,7 @@ mod tests {
         }
         eprintln!("macros: {:#?}", r.dto.macros);
         eprintln!("skipped: {:#?}", r.skipped);
-        from_dto(r.dto).unwrap();
+        let doc = from_dto(r.dto).unwrap();
+        eprintln!("stick: {:?}", doc.profile.stick);
     }
 }

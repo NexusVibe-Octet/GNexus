@@ -45,7 +45,7 @@ It runs in the notification area, needs no Logitech software, and keeps working 
 - Stick as four keys, as the analog stick of a virtual Xbox 360 controller, or as a mouse
 - LCD screen applets: clock, stopwatch, timer, system monitor, MSI Afterburner readings (temperatures, load, FPS with their graph; Windows), now playing (media controls), profile picker; choose and order them, and **write your own in Lua** ([guide](docs/APPLETS.md))
 - In-game overlay to edit keys without leaving the game
-- Import / export of Logitech Gaming Software profiles (`.xml`)
+- Import / export of Logitech Gaming Software profiles (`.xml`). A complete G13 stick-mouse assignment can be imported when compatible with the profile-wide stick mode. Different or incomplete stick assignments and unrecognized active G13 inputs prevent automatic activation and are reported; applying mouse mode to banks without a matching assignment is also reported. LGS mouse speed is not imported, so adjust G Nexus's default speed and dead zone as needed.
 
 **G502 X PLUS**
 - DPI levels, report rate, lighting
